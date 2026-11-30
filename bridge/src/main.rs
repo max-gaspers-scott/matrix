@@ -80,13 +80,6 @@ async fn main() {
 }
 
 async fn run(st: Arc<State>) -> Result<(), Error> {
-    if st.cfg.bc_user != "t0" {
-        tracing::warn!(
-            "BENS_CHAT_USER={} but the shared crate's Bot socket still joins as t0; \
-             outgoing messages only work for chats t0 is in until that is made configurable",
-            st.cfg.bc_user
-        );
-    }
     // the appservice sender user, and every known puppet
     st.mx.ensure_registered("benschat_bot").await.ok();
     for (_, mxid) in st.db.users().await? {
@@ -107,10 +100,11 @@ async fn run(st: Arc<State>) -> Result<(), Error> {
     // Path A: the shared crate's blocking socket client on its own thread;
     // the callback only enqueues (ordering + never blocks the socket).
     let (tx_a, rx_a) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let bot = Bot::new(st.cfg.bc_user.clone());
     std::thread::Builder::new()
         .name("benschat-socket".into())
         .spawn(move || {
-            Bot::no_responce(move |m| {
+            bot.no_responce(move |m| {
                 let _ = tx_a.send(m);
             })
         })?;

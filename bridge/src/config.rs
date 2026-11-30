@@ -54,8 +54,7 @@ impl Config {
                 .map_err(|e| format!("bad LISTEN_ADDR {listen}: {e}"))?,
             database_url: var("DATABASE_URL", Some("sqlite://data/bridge/bridge.db"))?,
             bc_url: var("BENS_CHAT_URL", Some("http://localhost:9821"))?,
-            // Bot::no_responce still hard-codes t0/aaa (see PLAN.md blockers),
-            // so the defaults match it until the shared crate reads env vars.
+            // the shared crate's Bot socket joins chats as this user
             bc_user: var("BENS_CHAT_USER", Some("t0"))?,
             bc_password: var("BENS_CHAT_PASSWORD", Some("aaa"))?,
             puppet_prefix: var("PUPPET_PREFIX", Some("bc_"))?,

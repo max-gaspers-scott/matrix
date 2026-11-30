@@ -1,6 +1,7 @@
 use bens_chat_shared::Bot;
 fn main() {
-    Bot::no_responce(|msg| {
+    let name = std::env::var("BENS_CHAT_USER").unwrap_or_else(|_| "t0".into());
+    Bot::new(name).no_responce(|msg| {
         println!("msg: {}", msg.content);
     })
 }

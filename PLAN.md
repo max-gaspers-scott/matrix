@@ -2,14 +2,14 @@
 
 > Handoff document for an agent picking up this work. Read it fully before writing code.
 
-## Status (2026-11-25, updated end of session 2)
+## Status (2026-11-29, updated session 3)
 
 | Phase | State |
 |---|---|
-| 1. Infra (homeserver + bridges) | **Done** — stack runs; only untested step is a real WhatsApp QR link (needs the user's phone) |
+| 1. Infra (homeserver + bridges) | **Done** — stack runs; real WhatsApp QR link done 2026-11-28 (user's phone, Bens Chat user `bridgetest`) |
 | 2. Bridge service skeleton | **Done** — `bridge/`, in compose |
-| 3. Text messages both directions | **Done, tested against a simulated portal** (plain Matrix room); needs a real WhatsApp link to confirm end to end |
-| 4. Account linking + auto-created chats | Linking: **CLI done** (`bc-bridge link`). In-app UX + auto chat creation: **BLOCKED** (see "Blockers") |
+| 3. Text messages both directions | **Done** — tested against a simulated portal; real WhatsApp linked and a real portal (`Brian (WA)`) mapped; full round-trip still to be confirmed by the user |
+| 4. Account linking + auto-created chats + initial chat copy | Linking: **CLI done** (`bc-bridge link`). Auto chat creation + initial copy: **designed, waiting on the user's socket-join change** (see Phase 4 + "Blockers") — do not start before it lands |
 | 5. Replies, media, edits, reactions | Not started (media → `[image] name` placeholder, edits skipped) |
 
 ## What exists now (session 2)
@@ -34,9 +34,19 @@ Test data created in the user's dev Bens Chat DB: user `bridgetest` (password `b
 ### Decisions / deviations made in session 2
 - **No ruma**: Matrix types are plain `serde_json` (we only touch ~6 endpoints and 2 event types); smaller build. Add ruma if the event handling grows in phase 5.
 - **Bridge runs in compose, not on the host**: the dev box's firewall drops container→host traffic, so tuwunel can't reach a `cargo run` bridge on the host. Because `Bot` hard-codes `localhost:9821`, `src/shim.rs` (enabled by `LOCALHOST_SHIM_TARGET=app:8081`) listens on the container's 127.0.0.1:9821 and forwards. **Delete the shim when the shared crate reads its URL from env.**
-- **Dev identity**: `BENS_CHAT_USER` defaults to `t0` because `Bot` joins as t0. Since Path A skips the bridge account's messages, the *owner* of a bridged chat must be another user (tested with `bridgetest`). Once `Bot` takes credentials from env, create a dedicated `whatsapp_bridge` account and set `BENS_CHAT_USER`/`BENS_CHAT_PASSWORD`.
+- **Dev identity**: `BENS_CHAT_USER` (default `t0`) is passed to `Bot::new(name)`, so the socket joins chats as that user. Since Path A skips the bridge account's messages, the *owner* of a bridged chat must be another user (tested with `bridgetest`). Once the shared crate reads the password from env, create a dedicated `whatsapp_bridge` account and set `BENS_CHAT_USER`/`BENS_CHAT_PASSWORD`.
 - If the `Bot` thread panics (bad payload / backend down at start) the bridge exits so docker restarts it. A silent socket *disconnect* is not detectable from outside `Bot` → still needs reconnect in the shared crate.
 - Puppet localparts escape usernames (`A`→`_a`, `_`→`__`, other → `=xx`), e.g. `bc_t0`.
+
+### Decisions made in session 3 (2026-11-29)
+- **Shared crate API change**: `Bot::new(name)` + `bot.no_responce(..)` (method). Bridge passes `BENS_CHAT_USER`; the "always joins as t0" warning is gone. Password still hard-coded (user moving it to env; no impact on this repo).
+- **Chats, not contacts**: only conversations that have messages are bridged; contacts never messaged are not copied.
+- **WhatsApp group chats are bridged** (sender-name prefix already handles multiple senders).
+- **Auto chat creation**: every new portal room → Bens Chat chat created by the bridge account, owner added, mapping stored. Skip the bridge's management/status room (e.g. `WhatsApp (+1410…)`).
+- **Initial copy on link**: the **50 most recent chats** from WhatsApp's history sync, each with its **last 3 messages** re-posted (oldest first, timestamped now, prefixed with the original date, e.g. `(Nov 12) Guy: …`; media → `[image] name` placeholder). No full history import.
+- **Wait for the socket change**: don't build auto-create / initial copy until the user's backend socket-join change lands (no restart-based workaround).
+- **Fresh start is OK**: all data is local test data. Before Phase 4 testing: remove the linked device on the phone, wipe tuwunel/whatsapp/gmessages/bridge data, re-run `setup.sh` with backfill enabled, relink. Bens Chat dev DB test data (`bridgetest`, `Brian (WA)`, `Mom (test portal)`) is the user's call.
+- **Sizing (estimates)**: see Phase 6.
 
 ### Findings for later phases
 - **Google Messages login is cookie-based now**: the gmessages bridge only offers the `google` flow (`cookies` step: SSID, APISID, SAPISID, OSID, … from accounts.google.com), then an emoji confirmation on the phone. No QR flow. The CLI prompts for the cookies, but an in-app UX will need a browser-side cookie grab or a manual paste form. Not tested.
@@ -62,7 +72,7 @@ A Beeper-like setup: users of **Bens Chat** (the user's own Rust chat app) see t
 | Path | What |
 |---|---|
 | `/home/mgs/matrix/` | **This project.** All new code/config goes here. |
-| `/home/mgs/matrix/test_bot/` | User's working example: `Bot::no_responce` printing every incoming message. |
+| `/home/mgs/matrix/test_bot/` | User's working example: `Bot::new(name).no_responce(..)` printing every incoming message (name from `BENS_CHAT_USER`, default `t0`). |
 | `/home/mgs/bens_chat/shared/src/lib.rs` | Shared crate `bens-chat-shared` (structs + `Bot`). Read-only for us. |
 | `/home/mgs/bens_chat/backend/src/` | Chat app backend (axum + socketioxide + Postgres). Read-only for us. |
 
@@ -83,7 +93,7 @@ Depend on the shared crate by path: `bens-chat-shared = { path = "/home/mgs/bens
 - **Adding a participant**: `POST /user-chats` `{chat_id, user_name}`.
 - **Reading a chat**: `GET /messages?parent=<chat_id>` → root + entire subtree, ordered by `sent_at` (requires membership).
 - **Realtime**: client connects socket.io namespace `/`, emits `join_chats` with a username; server joins the socket to rooms for all that user's chats **at that moment only**. New messages are emitted as `new_message` with payload `{"res": "success", "data": <Message>}`.
-- **`Bot::no_responce(F)`** where `F: Fn(Message) + Send + 'static`: connects socket.io (sync `rust_socketio` client), calls `F` for each `new_message`, then parks the thread forever. Currently hard-codes user `t0` and `http://localhost:9821` (user is switching these to env vars). `Bot::start` is broken (spawned future never awaited) — **don't use it**.
+- **`Bot::new(name).no_responce(F)`** (method, consumes the `Bot`) where `F: Fn(Message) + Send + 'static`: connects socket.io (sync `rust_socketio` client), calls `F` for each `new_message`, then parks the thread forever. Joins chats as `name`; still hard-codes `http://localhost:9821` (password moving to env). `Bot::start` is broken (spawned future never awaited) — **don't use it**.
 
 ## Architecture
 
@@ -123,7 +133,7 @@ The bridge service is a **standalone binary** (like `test_bot`), not embedded in
 | Google Messages | **mautrix-gmessages** `dock.mau.dev/mautrix/gmessages` | bridgev2, SQLite DB. | 20–50 MB |
 | Bridge service | Rust, this repo | ~5–15 MB, distroless/scratch image. | 5–15 MB |
 
-Resource settings: federation off, SQLite (no Postgres for bridges), limit/disable history backfill, disable bridge↔Matrix E2EE (all on one private network).
+Resource settings: federation off, SQLite (no Postgres for bridges), history backfill limited (50 chats, few messages — Phase 4), disable bridge↔Matrix E2EE (all on one private network).
 
 ### Bridge service — Rust stack
 
@@ -155,7 +165,7 @@ Resource settings: federation off, SQLite (no Postgres for bridges), limit/disab
 7. Running the sync `Bot::no_responce` alongside tokio:
    ```rust
    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
-   std::thread::spawn(move || Bot::no_responce(move |m| { let _ = tx.send(m); }));
+   std::thread::spawn(move || Bot::new(name).no_responce(move |m| { let _ = tx.send(m); }));
    ```
 
 ## Phases
@@ -184,10 +194,11 @@ Resource settings: federation off, SQLite (no Postgres for bridges), limit/disab
 - **Done when:** a message typed in Bens Chat arrives on WhatsApp and a reply appears back in Bens Chat, with no echoes/duplicates.
 - Needs the user's env-var login change to run as the dedicated bridge account (can test as `t0` before).
 
-### Phase 4 — Account linking + auto chat creation — **BLOCKED** (CLI linking + manual `create-chat` done)
+### Phase 4 — Account linking + auto chat creation + initial copy — **WAITING on socket-join change** (CLI linking + manual `create-chat` done)
 - Proxy the bridgev2 provisioning API (`/_matrix/provision/v3/login/...`, verify against mautrix docs) so a user can link WhatsApp / Google Messages from Bens Chat (QR / pairing code shown in the app).
-- When the bridge invites the puppet to a new portal room: create a Bens Chat chat (`POST /messages`, `parent_id: null`, `{"title": "<name> (WhatsApp)"}`), add the user via `POST /user-chats`, store mapping.
-- **Blocked because:** Bens Chat sockets only join chat rooms at `join_chats` time. After the bridge creates a chat, neither the bridge's `Bot` socket nor the user's open frontend receives messages for it until reconnect, and `Bot::no_responce` doesn't expose the socket to re-emit `join_chats`. Waiting on the user to fix this in the backend/shared crate (preferred: when a participant is added, join that user's connected sockets to the room).
+- When the bridge invites the puppet to a new portal room (DMs **and groups**; skip the bridge's management room): create a Bens Chat chat (`POST /messages`, `parent_id: null`, `{"title": "<name> (WhatsApp)"}`), add the user via `POST /user-chats`, store mapping.
+- **Initial copy**: enable mautrix-whatsapp backfill in `setup.sh`, capped to the **50 most recent conversations** and a few messages each. For each new portal, the bridge fetches the room's last **3** `m.room.message` events via the client-server `/messages` API and posts them oldest first as `(<orig date>) <name>: <text>`, recording their event ids so they aren't re-posted when they also arrive via transactions. Then relink (history sync is only sent at link time) — fresh start per the session-3 decisions.
+- **Waiting because:** Bens Chat sockets only join chat rooms at `join_chats` time. After the bridge creates a chat, neither the bridge's `Bot` socket nor the user's open frontend receives messages for it until reconnect, and `Bot::no_responce` doesn't expose the socket to re-emit `join_chats`. Agreed fix (user implements, backend): on `join_chats` also join the socket to a personal room `user:<name>`; when `POST /user-chats` adds a user, server-side join every socket in `user:<name>` to the chat's room (same for the creator when a root message is posted); optionally emit `chat_added` to `user:<name>` for the frontend. Trigger is "user added to chat", not root-message creation, because the bridge adds the owner *after* creating the root.
 - Also the place to decide the UX for login (where the QR is shown in Bens Chat).
 
 ### Phase 5 — Rich features
@@ -197,20 +208,24 @@ Resource settings: federation off, SQLite (no Postgres for bridges), limit/disab
 - Optional simplification once backend includes `chat_id` in `new_message`: drop the message→chat cache.
 
 ### Phase 6 — Deploy
+- Target: **Linode 4 GB** + 1–2 GB swap; `mem_limit` on bridge containers so one can't starve Postgres; add a Linode block-storage volume for media (RustFS) when needed.
+- RAM estimate for 5–10 moderate users (only the WhatsApp per-login figure is measured: +17 MB for one login): tuwunel 100–400 MB, mautrix-whatsapp ~15–30 MB/login, mautrix-gmessages ~15–25 MB/login, mautrix-meta (Instagram, possible later) ~20–40 MB/login, bc-bridge < 30 MB, Bens Chat app+Postgres+RustFS 250–450 MB, OS+Docker 300–400 MB → **~0.8–1.5 GB WhatsApp only, ~1.2–2.2 GB with all three**; history-sync spikes on first link (+100–300 MB per bridge, briefly). Re-measure with `docker stats` after each real login.
+- Measured 2026-11-28 (one WhatsApp login, idle): tuwunel 31 MB, whatsapp 31 MB, gmessages 11 MB, bridge 3 MB, Bens Chat app 7 MB, Postgres 20 MB, RustFS 117 MB.
 - Backups (Tuwunel DB, bridge SQLite files, bridge service DB), log rotation, health endpoint, restart policies, final RAM measurement.
 
 ## Blockers / pending changes owned by the user (do not implement)
 
 | Item | Where | Needed by |
 |---|---|---|
-| Login + base URL from env vars (currently `t0`/`aaa`, `localhost:9821` hard-coded) | shared crate `Bot` | Phase 3 (dev can use `t0` before) |
+| Password + base URL from env vars (name now via `Bot::new`; `localhost:9821` still hard-coded) | shared crate `Bot` | Phase 3 (dev can use `t0` before) |
 | Error handling: `unwrap()` on payload deserialize in `no_responce` callback | shared crate | Nice to have before long runs |
-| Socket reconnect (`rust_socketio` likely needs `.reconnect(true)`) | shared crate | Before deploy |
-| **Join sockets to newly created chats** | backend / shared crate | **Phase 4 (blocking)** |
+| `Bot::start` still uses `BOT_NAME`/`"t0"` instead of `self.name`; `test_bot` unit test calls `no_responce` (never returns) so `cargo test` hangs | shared crate | Nice to have |
+| Socket reconnect (`rust_socketio` likely needs `.reconnect(true)`) — already hit an `EngineIO Error` that silently killed the socket on 2026-11-28 | shared crate | Before deploy |
+| **Join sockets to chats when a user is added** (`user:<name>` room + server-side join on `POST /user-chats` and root creation; optional `chat_added` event) — see Phase 4 | backend | **Phase 4 (blocking)** |
 | Include `chat_id` (root id) in `new_message` payload | backend | Optional, Phase 5 simplification |
 
 ### Security issues reported to the user (must be fixed before real users link accounts)
-- `join_chats` accepts a bare username with no auth → anyone can subscribe to anyone's chats.
+- `join_chats` accepts a bare username with no auth → anyone can subscribe to anyone's chats. (Natural to fix together with the socket-join change: take the username from the JWT.)
 - `POST /user-chats` lets any authenticated user add anyone to any chat.
 - Nested `POST /messages` doesn't verify the poster is a participant of the chat.
 
