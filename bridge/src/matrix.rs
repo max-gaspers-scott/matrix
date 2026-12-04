@@ -91,12 +91,26 @@ impl Matrix {
         as_user: Option<&str>,
         body: Option<Value>,
     ) -> Result<Value, Error> {
+        self.call_q(method, path, as_user, &[], body).await
+    }
+
+    async fn call_q(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        as_user: Option<&str>,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
         let mut req = self
             .http
             .request(method, format!("{}{}", self.base, path))
             .bearer_auth(&self.as_token);
         if let Some(u) = as_user {
             req = req.query(&[("user_id", u)]);
+        }
+        if !query.is_empty() {
+            req = req.query(query);
         }
         if let Some(b) = body {
             req = req.json(&b);
@@ -225,5 +239,42 @@ impl Matrix {
         .ok()?["displayname"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    /// Full current state of a room (array of state events).
+    pub async fn room_state(&self, room_id: &str, as_user: &str) -> Result<Vec<Value>, Error> {
+        let v = self
+            .call(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/rooms/{}/state", enc(room_id)),
+                Some(as_user),
+                None,
+            )
+            .await?;
+        match v {
+            Value::Array(a) => Ok(a),
+            _ => Err("state: expected an array".into()),
+        }
+    }
+
+    /// The newest `limit` `m.room.message` events of a room, newest first.
+    pub async fn recent_messages(
+        &self,
+        room_id: &str,
+        as_user: &str,
+        limit: u32,
+    ) -> Result<Vec<Value>, Error> {
+        let limit = limit.to_string();
+        let filter = json!({"types": ["m.room.message"]}).to_string();
+        let v = self
+            .call_q(
+                reqwest::Method::GET,
+                &format!("/_matrix/client/v3/rooms/{}/messages", enc(room_id)),
+                Some(as_user),
+                &[("dir", "b"), ("limit", &limit), ("filter", &filter)],
+                None,
+            )
+            .await?;
+        Ok(v["chunk"].as_array().cloned().unwrap_or_default())
     }
 }

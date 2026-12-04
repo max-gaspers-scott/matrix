@@ -118,22 +118,28 @@ impl BensChat {
         }
     }
 
+    /// Add `user_name` to the chat (the bridge account must be a participant).
+    /// Already being a participant counts as success.
     pub async fn add_participant(&self, chat_id: Uuid, user_name: &str) -> Result<(), Error> {
         let url = format!("{}/user-chats", self.base);
-        let v: Value = self
-            .with_token(|token| {
-                let req = self
-                    .http
-                    .post(&url)
-                    .json(&json!({"chat_id": chat_id, "user_name": user_name}))
-                    .bearer_auth(token);
-                async move { Ok(req.send().await?.error_for_status()?.json().await?) }
-            })
-            .await?;
-        if v["res"] == "success" {
-            Ok(())
-        } else {
-            Err(format!("POST /user-chats: {}", v["res"]).into())
-        }
+        self.with_token(|token| {
+            let req = self
+                .http
+                .post(&url)
+                .json(&json!({"chat_id": chat_id, "user_name": user_name}))
+                .bearer_auth(token);
+            async move {
+                let res = req.send().await?;
+                let status = res.status();
+                let v: Value = res.json().await.unwrap_or(Value::Null);
+                let msg = v["res"].as_str().unwrap_or_default();
+                if (status.is_success() && msg == "success") || msg.contains("duplicate key") {
+                    Ok(())
+                } else {
+                    Err(format!("POST /user-chats: {status} {msg}").into())
+                }
+            }
+        })
+        .await
     }
 }

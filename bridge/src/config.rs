@@ -29,6 +29,9 @@ pub struct Config {
     pub whatsapp_provision: String,
     pub gmessages_provision: String,
     pub provision_secret: String,
+    /// How long after a portal room appears to run the initial copy, so the
+    /// mautrix backfill has landed in the room first.
+    pub initial_copy_delay_secs: u64,
 }
 
 fn var(name: &str, default: Option<&str>) -> Result<String, String> {
@@ -61,6 +64,9 @@ impl Config {
             whatsapp_provision: var("WHATSAPP_PROVISION_URL", Some("http://localhost:29318"))?,
             gmessages_provision: var("GMESSAGES_PROVISION_URL", Some("http://localhost:29336"))?,
             provision_secret: var("PROVISION_SECRET", Some(""))?,
+            initial_copy_delay_secs: var("INITIAL_COPY_DELAY_SECS", Some("30"))?
+                .parse()
+                .map_err(|e| format!("bad INITIAL_COPY_DELAY_SECS: {e}"))?,
         })
     }
 

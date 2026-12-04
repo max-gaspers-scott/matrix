@@ -7,6 +7,7 @@ mod db;
 mod incoming;
 mod matrix;
 mod outgoing;
+mod portal;
 mod shim;
 
 use std::sync::Arc;

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -17,6 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::State;
+use crate::db::now_ms;
+use crate::portal;
 
 #[derive(Clone)]
 struct Http {
@@ -143,10 +146,26 @@ async fn ping(
 
 pub async fn run(mut rx: UnboundedReceiver<Value>, st: Arc<State>) {
     let mut names: HashMap<String, String> = HashMap::new();
-    while let Some(ev) = rx.recv().await {
-        let id = ev["event_id"].as_str().unwrap_or("?").to_owned();
-        if let Err(e) = handle(&st, &ev, &mut names).await {
-            tracing::error!(event_id = id, "matrix → bens chat failed: {e}");
+    portal::startup(&st).await;
+    loop {
+        // sleep until the next initial copy is due (or an hour, then re-check)
+        let wait = match st.db.next_copy_due().await {
+            Ok(Some(t)) => Duration::from_millis((t - now_ms()).max(0) as u64),
+            Ok(None) => Duration::from_secs(3600),
+            Err(e) => {
+                tracing::error!("loading initial copies: {e}");
+                Duration::from_secs(60)
+            }
+        };
+        tokio::select! {
+            ev = rx.recv() => {
+                let Some(ev) = ev else { break };
+                let id = ev["event_id"].as_str().unwrap_or("?").to_owned();
+                if let Err(e) = handle(&st, &ev, &mut names).await {
+                    tracing::error!(event_id = id, "matrix → bens chat failed: {e}");
+                }
+            }
+            _ = tokio::time::sleep(wait) => portal::run_due_copies(&st, &mut names).await,
         }
     }
 }
@@ -163,7 +182,8 @@ async fn handle(
     }
 }
 
-/// Auto-accept invites to our puppets (portal rooms created by mautrix).
+/// Auto-accept invites to our puppets (portal rooms created by mautrix), then
+/// create the Bens Chat chat for the room (Phase 4, see `portal`).
 async fn on_member(st: &State, ev: &Value) -> Result<(), crate::Error> {
     let (Some(target), Some(room)) = (ev["state_key"].as_str(), ev["room_id"].as_str()) else {
         return Ok(());
@@ -175,24 +195,20 @@ async fn on_member(st: &State, ev: &Value) -> Result<(), crate::Error> {
         st.mx.ensure_registered(lp).await?;
     }
     st.mx.join(room, target).await?;
-    let mapped = st.db.chat_by_room(room).await?.is_some();
     tracing::info!(
         room,
         puppet = target,
         inviter = ev["sender"].as_str().unwrap_or("?"),
-        mapped,
-        "joined portal room{}",
-        if mapped {
-            ""
-        } else {
-            " (not mapped to a Bens Chat chat yet — see `bc-bridge rooms`)"
-        }
+        "joined room"
     );
-    Ok(())
+    // the invite's timestamp separates pre-existing history (mautrix backfill
+    // comes after the invite, with the original timestamps) from live messages
+    let pivot = ev["origin_server_ts"].as_i64().unwrap_or_else(now_ms);
+    portal::auto_create(st, room, target, pivot).await
 }
 
 /// Text to post into Bens Chat for a Matrix message, or None to skip it.
-fn body_text(content: &Value) -> Option<String> {
+pub(crate) fn body_text(content: &Value) -> Option<String> {
     // edits (phase 5) — skip so they don't show up as duplicate messages
     if content["m.relates_to"]["rel_type"] == "m.replace" {
         return None;
@@ -215,7 +231,11 @@ fn body_text(content: &Value) -> Option<String> {
     Some(text)
 }
 
-async fn sender_name(st: &State, user_id: &str, names: &mut HashMap<String, String>) -> String {
+pub(crate) async fn sender_name(
+    st: &State,
+    user_id: &str,
+    names: &mut HashMap<String, String>,
+) -> String {
     if let Some(n) = names.get(user_id) {
         return n.clone();
     }
@@ -253,6 +273,17 @@ async fn on_message(
     let Some(chat) = st.db.chat_by_room(room).await? else {
         return Ok(());
     };
+    // the initial copy (still pending) posts this room's messages itself
+    if chat.copy_pending {
+        return Ok(());
+    }
+    // older than the chat: backfilled history, only the initial copy posts that
+    if ev["origin_server_ts"]
+        .as_i64()
+        .is_some_and(|ts| ts < chat.created_at)
+    {
+        return Ok(());
+    }
     if st.db.event_seen(event_id).await? {
         return Ok(());
     }

@@ -14,6 +14,10 @@ pub struct Chat {
     pub room_id: String,
     pub network: String,
     pub owner: String,
+    /// ms since epoch; Matrix events older than this are pre-existing history.
+    pub created_at: i64,
+    /// The initial copy hasn't run yet (live messages wait for it).
+    pub copy_pending: bool,
 }
 
 fn chat_from_row(r: sqlx::sqlite::SqliteRow) -> Option<Chat> {
@@ -22,7 +26,16 @@ fn chat_from_row(r: sqlx::sqlite::SqliteRow) -> Option<Chat> {
         room_id: r.get("room_id"),
         network: r.get("network"),
         owner: r.get("owner"),
+        created_at: r.get("created_at"),
+        copy_pending: r.get::<Option<i64>, _>("copy_after").is_some(),
     })
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl Db {
@@ -64,15 +77,36 @@ impl Db {
         Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
+    /// The Bens Chat user whose puppet is `matrix_user`.
+    pub async fn user_by_matrix(&self, matrix_user: &str) -> sqlx::Result<Option<String>> {
+        sqlx::query_scalar("SELECT bc_user FROM users WHERE matrix_user = ?")
+            .bind(matrix_user)
+            .fetch_optional(&self.0)
+            .await
+    }
+
     // ------------------------------------------------------------ chats
-    pub async fn insert_chat(&self, c: &Chat) -> sqlx::Result<()> {
-        sqlx::query("INSERT INTO chats (chat_id, room_id, network, owner) VALUES (?, ?, ?, ?)")
-            .bind(c.chat_id.to_string())
-            .bind(&c.room_id)
-            .bind(&c.network)
-            .bind(&c.owner)
-            .execute(&self.0)
-            .await?;
+    /// Store a mapping. `owner_added`: the owner is already a participant.
+    /// `copy_after`: when the initial copy is due (None = no initial copy).
+    pub async fn insert_chat(
+        &self,
+        c: &Chat,
+        owner_added: bool,
+        copy_after: Option<i64>,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO chats (chat_id, room_id, network, owner, created_at, owner_added, copy_after)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(c.chat_id.to_string())
+        .bind(&c.room_id)
+        .bind(&c.network)
+        .bind(&c.owner)
+        .bind(c.created_at)
+        .bind(owner_added)
+        .bind(copy_after)
+        .execute(&self.0)
+        .await?;
         // the root message belongs to its own chat
         self.record_message(c.chat_id, c.chat_id, None).await
     }
@@ -103,6 +137,83 @@ impl Db {
             .fetch_optional(&self.0)
             .await?;
         Ok(r.and_then(chat_from_row))
+    }
+
+    pub async fn set_owner_added(&self, chat_id: Uuid) -> sqlx::Result<()> {
+        sqlx::query("UPDATE chats SET owner_added = 1 WHERE chat_id = ?")
+            .bind(chat_id.to_string())
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn chats_missing_owner(&self) -> sqlx::Result<Vec<Chat>> {
+        let rows = sqlx::query("SELECT * FROM chats WHERE owner_added = 0")
+            .fetch_all(&self.0)
+            .await?;
+        Ok(rows.into_iter().filter_map(chat_from_row).collect())
+    }
+
+    /// When the next initial copy is due (ms), if any.
+    pub async fn next_copy_due(&self) -> sqlx::Result<Option<i64>> {
+        sqlx::query_scalar("SELECT MIN(copy_after) FROM chats")
+            .fetch_one(&self.0)
+            .await
+    }
+
+    /// Chats whose initial copy is due at `now` (ms), with the attempt count.
+    pub async fn due_copies(&self, now: i64) -> sqlx::Result<Vec<(Chat, i64)>> {
+        let rows = sqlx::query(
+            "SELECT * FROM chats WHERE copy_after IS NOT NULL AND copy_after <= ? ORDER BY copy_after",
+        )
+        .bind(now)
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let attempts: i64 = r.get("copy_attempts");
+                chat_from_row(r).map(|c| (c, attempts))
+            })
+            .collect())
+    }
+
+    /// Mark the initial copy done (`retry_at` None) or reschedule it.
+    pub async fn finish_copy(&self, chat_id: Uuid, retry_at: Option<i64>) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE chats SET copy_after = ?, copy_attempts = copy_attempts + 1 WHERE chat_id = ?",
+        )
+        .bind(retry_at)
+        .bind(chat_id.to_string())
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ ignored rooms
+    pub async fn ignore_room(&self, room_id: &str, reason: &str) -> sqlx::Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO ignored_rooms (room_id, reason) VALUES (?, ?)")
+            .bind(room_id)
+            .bind(reason)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unignore_room(&self, room_id: &str) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM ignored_rooms WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn room_ignored(&self, room_id: &str) -> sqlx::Result<bool> {
+        let r: Option<i64> = sqlx::query_scalar("SELECT 1 FROM ignored_rooms WHERE room_id = ?")
+            .bind(room_id)
+            .fetch_optional(&self.0)
+            .await?;
+        Ok(r.is_some())
     }
 
     pub async fn chat_by_room(&self, room_id: &str) -> sqlx::Result<Option<Chat>> {

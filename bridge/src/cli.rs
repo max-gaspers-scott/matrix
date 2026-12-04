@@ -1,6 +1,7 @@
 //! Admin subcommands: link an account, list portal rooms, map chats.
-//! (Phase 4 will expose linking inside Bens Chat; until then this is how
-//! a user's WhatsApp / Google Messages gets connected.)
+//! (Linking inside the Bens Chat app is still to come; until then this is how
+//! a user's WhatsApp / Google Messages gets connected. Chats for new portal
+//! rooms are created automatically by the running bridge, see `portal`.)
 
 use std::io::{BufRead, Write};
 
@@ -19,11 +20,11 @@ usage: bc-bridge [command]
   rooms <user>                              list portal rooms the user's puppet is in
   create-chat <room_id> <user> <network>    create a Bens Chat chat for a portal room and map it
   map <chat_id> <room_id> <user> <network>  map an existing Bens Chat chat to a portal room
-  unmap <chat_id>                           remove a mapping
+  unmap <chat_id>                           remove a mapping (the room won't get a new chat)
   chats                                     list mappings
 
-Restart the bridge after create-chat/map so its Bens Chat socket joins the
-chat (see PLAN.md, blocker: sockets only join chats at connect time).";
+The running bridge creates a chat for every new portal room by itself
+(plus a copy of its last 3 messages); create-chat/map are for manual fixes.";
 
 pub type Error = crate::Error;
 
@@ -92,8 +93,11 @@ pub async fn map(
         room_id: room_id.to_owned(),
         network: network.to_owned(),
         owner: user.to_owned(),
+        created_at: crate::db::now_ms(),
+        copy_pending: false,
     };
-    st.db.insert_chat(&chat).await?;
+    st.db.insert_chat(&chat, true, None).await?;
+    st.db.unignore_room(room_id).await?;
     // seed the message→chat cache (also checks the bridge account is a participant)
     match st.bc.chat_tree(chat_id).await {
         Ok(msgs) => {
@@ -135,7 +139,13 @@ pub async fn create_chat(
 }
 
 pub async fn unmap(st: &State, chat_id: &str) -> Result<(), Error> {
-    if st.db.delete_chat(Uuid::parse_str(chat_id)?).await? {
+    let id = Uuid::parse_str(chat_id)?;
+    let room = st.db.chat_by_id(id).await?.map(|c| c.room_id);
+    if st.db.delete_chat(id).await? {
+        // otherwise the bridge would create a fresh chat for it on restart
+        if let Some(room) = room {
+            st.db.ignore_room(&room, "unmapped by admin").await?;
+        }
         println!("unmapped {chat_id}");
     } else {
         println!("no mapping for {chat_id}");
