@@ -88,17 +88,61 @@ sub(r'^    federate_rooms: true$', '    federate_rooms: false')
 # logging: info to stdout only (no log files filling the disk)
 sub(r'^    min_level: debug$', '    min_level: info')
 sub(r'^        - type: file\n(          .*\n)+', '')
+
+# ---- history: bridge the 50 most recent chats, a few messages each (Phase 4).
+# Key names checked against upstream (see PLAN.md, Phase 4):
+#   backfill.*                        mautrix/go bridgev2/matrix/mxmain/example-config.yaml
+#   network.history_sync.*            mautrix/whatsapp pkg/connector/example-config.yaml
+#   network.initial_chat_sync_count   mautrix/gmessages pkg/connector/example-config.yaml
+# (network-specific options are nested under `network:`, 4-space indent.)
+def block(keys):
+    """Line index of the YAML key at `keys` (4-space indent per level), or None."""
+    lines = s.split('\n')
+    start, end = 0, len(lines)
+    for depth, key in enumerate(keys):
+        pat = re.compile(r'^%s%s:(\s.*)?$' % (' ' * 4 * depth, re.escape(key)))
+        i = next((i for i in range(start, end) if pat.match(lines[i])), None)
+        if i is None:
+            return None, lines
+        j = i + 1
+        while j < end:
+            l = lines[j]
+            if l.strip() and not l.lstrip().startswith('#') and len(l) - len(l.lstrip()) <= 4 * depth:
+                break
+            j += 1
+        start, end = i + 1, j
+    return i, lines
+
+def get(keys):
+    i, lines = block(keys)
+    return None if i is None else lines[i].split(':', 1)[1].strip()
+
+def set_key(keys, value):
+    global s
+    i, lines = block(keys)
+    if i is None:
+        sys.exit(f"{path}: key not found: {'.'.join(keys)}")
+    lines[i] = '%s%s: %s' % (' ' * 4 * (len(keys) - 1), keys[-1], value)
+    s = '\n'.join(lines)
+
+want = {
+    ('backfill', 'enabled'): 'true',
+    # a few messages per chat; the Rust bridge copies the last 3 into Bens Chat
+    ('backfill', 'max_initial_messages'): '5',
+}
+if name == 'whatsapp':
+    want[('network', 'history_sync', 'max_initial_conversations')] = '50'
+elif name == 'gmessages':
+    want[('network', 'initial_chat_sync_count')] = '50'
+for k, v in want.items():
+    set_key(list(k), v)
+
+# assert what we rely on, so a renamed key / new upstream default can't slip in
+want[('encryption', 'allow')] = 'false'  # E2EE stays off (left at its default)
+for k, v in want.items():
+    if get(list(k)) != v:
+        sys.exit(f"{path}: expected {'.'.join(k)} = {v}, got {get(list(k))}")
 open(path, 'w').write(s)
-PY
-  # backfill (already disabled by default) and E2EE (allow: false by default)
-  # are left at their defaults; assert them so a new upstream default can't slip in.
-  python3 - "$cfg" <<'PY'
-import re, sys
-s = open(sys.argv[1]).read()
-for sect in ("backfill", "encryption"):
-    m = re.search(rf'^{sect}:\n(?:    .*\n|\s*#.*\n|\n)*?    (enabled|allow): (\w+)', s, re.M)
-    if not m or m.group(2) != "false":
-        sys.exit(f"{sys.argv[1]}: expected {sect}.{m.group(1) if m else '?'} = false")
 PY
 }
 
