@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::State;
 use crate::config::network_label;
 use crate::db::Chat;
+use crate::provision::Provision;
 
 pub const USAGE: &str = "\
 usage: bc-bridge [command]
@@ -36,7 +37,7 @@ fn check_network(n: &str) -> Result<(), Error> {
 }
 
 /// Make sure the user's puppet exists and is recorded.
-async fn ensure_puppet(st: &State, user: &str) -> Result<String, Error> {
+pub(crate) async fn ensure_puppet(st: &State, user: &str) -> Result<String, Error> {
     st.mx
         .ensure_registered(&st.mx.puppet_localpart(user))
         .await?;
@@ -179,45 +180,11 @@ fn print_qr(data: &str) {
 
 pub async fn link(st: &State, network: &str, user: &str, flow: Option<&str>) -> Result<(), Error> {
     check_network(network)?;
-    let base = st
-        .cfg
-        .provision_url(network)
-        .ok_or("no provisioning url")?
-        .trim_end_matches('/')
-        .to_owned();
-    if st.cfg.provision_secret.is_empty() {
-        return Err("PROVISION_SECRET is not set (run scripts/setup.sh)".into());
-    }
     let puppet = ensure_puppet(st, user).await?;
-    // no timeout: display_and_wait steps block until the phone confirms
-    let http = reqwest::Client::new();
-    let call = |method: reqwest::Method, path: String, body: Option<Value>| {
-        let mut req = http
-            .request(method, format!("{base}/_matrix/provision/v3{path}"))
-            .bearer_auth(&st.cfg.provision_secret)
-            .query(&[("user_id", puppet.as_str())]);
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        async move {
-            let res = req.send().await?;
-            let status = res.status();
-            let v: Value = res.json().await.unwrap_or(Value::Null);
-            if status.is_success() {
-                Ok::<Value, Error>(v)
-            } else {
-                Err(format!("{status}: {}", v["error"].as_str().unwrap_or("?")).into())
-            }
-        }
-    };
-
-    let flows = call(reqwest::Method::GET, "/login/flows".into(), None).await?;
-    let flow_ids: Vec<&str> = flows["flows"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|f| f["id"].as_str()).collect())
-        .unwrap_or_default();
+    let prov = Provision::new(st, network, &puppet)?;
+    let flow_ids = prov.flows().await?;
     let flow = match flow {
-        Some(f) if flow_ids.contains(&f) => f.to_owned(),
+        Some(f) if flow_ids.iter().any(|x| x == f) => f.to_owned(),
         Some(f) => return Err(format!("flow {f:?} not offered; available: {flow_ids:?}").into()),
         None => flow_ids
             .first()
@@ -229,13 +196,11 @@ pub async fn link(st: &State, network: &str, user: &str, flow: Option<&str>) -> 
         network_label(network)
     );
 
-    let mut step = call(reqwest::Method::POST, format!("/login/start/{flow}"), None).await?;
+    let mut step = prov.start(&flow).await?;
     loop {
         if let Some(i) = step["instructions"].as_str() {
             println!("\n{i}");
         }
-        let login_id = step["login_id"].as_str().unwrap_or_default().to_owned();
-        let step_id = step["step_id"].as_str().unwrap_or_default().to_owned();
         let kind = step["type"].as_str().unwrap_or_default().to_owned();
         let body = match kind.as_str() {
             "complete" => {
@@ -301,11 +266,6 @@ pub async fn link(st: &State, network: &str, user: &str, flow: Option<&str>) -> 
             }
             other => return Err(format!("unsupported login step type {other:?}: {step}").into()),
         };
-        step = call(
-            reqwest::Method::POST,
-            format!("/login/step/{login_id}/{step_id}/{kind}"),
-            Some(body),
-        )
-        .await?;
+        step = prov.submit(&step, body).await?;
     }
 }

@@ -99,6 +99,29 @@ impl BensChat {
         .await
     }
 
+    /// Replace a message's content (`PATCH /messages?id=`); only the
+    /// message's sender (the bridge account) may do that. Ok(false): the
+    /// server found no such message of ours.
+    pub async fn edit(&self, message_id: Uuid, content: Value) -> Result<bool, Error> {
+        let url = format!("{}/messages", self.base);
+        let v: Value = self
+            .with_token(|token| {
+                let req = self
+                    .http
+                    .patch(&url)
+                    .query(&[("id", message_id.to_string())])
+                    .json(&json!({"content": content}))
+                    .bearer_auth(token);
+                async move { Ok(req.send().await?.error_for_status()?.json().await?) }
+            })
+            .await?;
+        match v["status"].as_str() {
+            Some("success") => Ok(true),
+            Some("failed") => Ok(false),
+            other => Err(format!("PATCH /messages: status {other:?}").into()),
+        }
+    }
+
     /// The chat root plus its whole subtree.
     pub async fn chat_tree(&self, chat_id: Uuid) -> Result<Vec<Message>, Error> {
         let url = format!("{}/messages", self.base);
