@@ -100,12 +100,15 @@ fn to_matrix(msg: &Message, chat: &Chat) -> Option<Value> {
 }
 
 async fn handle(
-    st: &State,
+    st: &Arc<State>,
     msg: &Message,
     last_refresh: &mut Option<Instant>,
 ) -> Result<(), crate::Error> {
     let Some(chat_id) = resolve_chat(st, msg, last_refresh).await? else {
-        tracing::debug!(message_id = %msg.message_id, "not in a bridged chat");
+        // not bridged: maybe a command in a setup chat with the bridge account
+        if !crate::setup::handle(st, msg).await? {
+            tracing::debug!(message_id = %msg.message_id, "not in a bridged chat");
+        }
         return Ok(());
     };
     // Always cache, even for messages we skip: later replies may point at them.

@@ -54,12 +54,9 @@ services:
       LISTEN_ADDR: 0.0.0.0:29400
       DATABASE_URL: sqlite:///data/bridge.db
       BENS_CHAT_URL: http://app:8081
-      # TEMPORARY: the shared crate's Bot dials localhost:9821; forward it.
-      # Remove once the shared crate reads its URL from the environment.
-      LOCALHOST_SHIM_TARGET: app:8081
       WHATSAPP_PROVISION_URL: http://whatsapp:29318
       GMESSAGES_PROVISION_URL: http://gmessages:29336
-      RUST_LOG: bc_bridge=info
+      RUST_LOG: ${RUST_LOG:-bc_bridge=info}
     volumes: ["./data/bridge:/data"]
     depends_on: [tuwunel]
     networks: [matrix, benschat]

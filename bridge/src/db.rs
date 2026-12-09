@@ -31,6 +31,17 @@ fn chat_from_row(r: sqlx::sqlite::SqliteRow) -> Option<Chat> {
     })
 }
 
+/// A bridged message an edit can be applied to (see `Db::edit_target`).
+#[derive(Clone, Debug)]
+pub struct EditTarget {
+    pub message_id: Uuid,
+    pub chat_id: Uuid,
+    /// Matrix sender of the original; None for rows from before edits.
+    pub sender: Option<String>,
+    /// e.g. `(Nov 12) Mom: `; None for rows from before edits.
+    pub prefix: Option<String>,
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -244,6 +255,53 @@ impl Db {
         .execute(&self.0)
         .await?;
         Ok(())
+    }
+
+    /// Record a message the bridge posted for a Matrix event, with what an
+    /// edit needs to rebuild it: the Matrix sender and the text put before
+    /// the body (e.g. `(Nov 12) Mom: `).
+    pub async fn record_incoming(
+        &self,
+        message_id: Uuid,
+        chat_id: Uuid,
+        event_id: &str,
+        sender: &str,
+        prefix: &str,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO messages (bc_message_id, chat_id, event_id, sender, prefix)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(bc_message_id) DO UPDATE
+               SET event_id = COALESCE(messages.event_id, excluded.event_id),
+                   sender = COALESCE(messages.sender, excluded.sender),
+                   prefix = COALESCE(messages.prefix, excluded.prefix)",
+        )
+        .bind(message_id.to_string())
+        .bind(chat_id.to_string())
+        .bind(event_id)
+        .bind(sender)
+        .bind(prefix)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// The Bens Chat message a Matrix event was bridged to, for editing it.
+    pub async fn edit_target(&self, event_id: &str) -> sqlx::Result<Option<EditTarget>> {
+        let r = sqlx::query(
+            "SELECT bc_message_id, chat_id, sender, prefix FROM messages WHERE event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(r.and_then(|r| {
+            Some(EditTarget {
+                message_id: Uuid::parse_str(r.get::<&str, _>("bc_message_id")).ok()?,
+                chat_id: Uuid::parse_str(r.get::<&str, _>("chat_id")).ok()?,
+                sender: r.get("sender"),
+                prefix: r.get("prefix"),
+            })
+        }))
     }
 
     pub async fn chat_of_message(&self, message_id: Uuid) -> sqlx::Result<Option<Uuid>> {

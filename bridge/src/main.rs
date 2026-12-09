@@ -4,13 +4,16 @@ mod benschat;
 mod cli;
 mod config;
 mod db;
+mod edits;
 mod incoming;
 mod matrix;
 mod outgoing;
 mod portal;
-mod shim;
+mod provision;
+mod setup;
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bens_chat_shared::{Bot, Message};
@@ -22,6 +25,8 @@ pub struct State {
     pub db: db::Db,
     pub mx: matrix::Matrix,
     pub bc: benschat::BensChat,
+    /// Bens Chat users with a WhatsApp login in progress (`setup`).
+    pub linking: Mutex<HashSet<String>>,
 }
 
 async fn state() -> Result<Arc<State>, Error> {
@@ -35,6 +40,7 @@ async fn state() -> Result<Arc<State>, Error> {
         bc: benschat::BensChat::new(&cfg, http),
         db,
         cfg,
+        linking: Mutex::new(HashSet::new()),
     }))
 }
 
@@ -91,12 +97,6 @@ async fn run(st: Arc<State>) -> Result<(), Error> {
         }
     }
     outgoing::preload(&st).await;
-
-    if let Ok(target) = std::env::var("LOCALHOST_SHIM_TARGET")
-        && !target.is_empty()
-    {
-        shim::start(target).await?;
-    }
 
     // Path A: the shared crate's blocking socket client on its own thread;
     // the callback only enqueues (ordering + never blocks the socket).

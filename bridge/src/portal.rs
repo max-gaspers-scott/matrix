@@ -11,7 +11,9 @@
 //!   chat existed, oldest first, as `(<Mon D>) <name>: <text>`, then any
 //!   message that arrived in the meantime. Until it has run, the live path
 //!   leaves the room alone; afterwards it skips anything older than the chat.
-//!   Posted event ids are recorded, so nothing is posted twice.
+//!   Posted event ids are recorded, so nothing is posted twice. A message
+//!   that was edited is posted with its latest text (edits in the same page
+//!   of events).
 //!
 //! Everything is driven from the Path B worker (`incoming::run`), so it is
 //! ordered with the live events and never runs concurrently with them.
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 use crate::State;
 use crate::config::network_label;
 use crate::db::{Chat, now_ms};
+use crate::edits::edit_of;
 use crate::incoming::{body_text, sender_name};
 
 /// Messages from before the chat existed that are copied into it.
@@ -223,6 +226,25 @@ pub fn plan_copy(
         .collect()
 }
 
+/// The latest text of every edited message among `events` (newest first),
+/// keyed by the edited event id. Edits by anyone but the original sender are
+/// ignored by `initial_copy`, so the sender is kept too.
+pub fn latest_edits(events: &[Value]) -> HashMap<&str, (&str, String)> {
+    let mut out = HashMap::new();
+    for ev in events {
+        if ev["type"] != "m.room.message" {
+            continue;
+        }
+        if let (Some(sender), Some((target, text))) =
+            (ev["sender"].as_str(), edit_of(&ev["content"]))
+        {
+            // newest first: the first edit seen for a target is the latest
+            out.entry(target).or_insert((sender, text));
+        }
+    }
+    out
+}
+
 /// Post the initial copy for one chat; returns how many messages were posted.
 async fn initial_copy(
     st: &State,
@@ -234,6 +256,7 @@ async fn initial_copy(
         .mx
         .recent_messages(&chat.room_id, &puppet, COPY_LOOKBACK)
         .await?;
+    let edits = latest_edits(&events);
     let mut posted = 0;
     for (ev, history) in plan_copy(&events, chat.created_at, |s| st.mx.is_puppet(s)) {
         let (Some(event_id), Some(sender), Some(text)) = (
@@ -247,19 +270,26 @@ async fn initial_copy(
         if st.db.event_seen(event_id).await? {
             continue;
         }
+        let text = match edits.get(event_id) {
+            Some((editor, latest)) if *editor == sender => latest.clone(),
+            _ => text,
+        };
         let name = sender_name(st, sender, names).await;
-        let line = if history {
+        let prefix = if history {
             let date = short_date(ev["origin_server_ts"].as_i64().unwrap_or(0));
-            format!("({date}) {name}: {text}")
+            format!("({date}) {name}: ")
         } else {
-            format!("{name}: {text}")
+            format!("{name}: ")
         };
         let id = st
             .bc
-            .send(Some(chat.chat_id), json!({"text": line}))
+            .send(
+                Some(chat.chat_id),
+                json!({"text": format!("{prefix}{text}")}),
+            )
             .await?;
         st.db
-            .record_message(id, chat.chat_id, Some(event_id))
+            .record_incoming(id, chat.chat_id, event_id, sender, &prefix)
             .await?;
         posted += 1;
     }
@@ -371,6 +401,32 @@ mod tests {
     fn msg(id: &str, sender: &str, ts: i64) -> Value {
         json!({"type": "m.room.message", "event_id": id, "sender": sender,
                "origin_server_ts": ts, "content": {"msgtype": "m.text", "body": id}})
+    }
+
+    fn edit(id: &str, sender: &str, target: &str, body: &str) -> Value {
+        json!({"type": "m.room.message", "event_id": id, "sender": sender,
+               "content": {"msgtype": "m.text", "body": format!("* {body}"),
+                 "m.new_content": {"msgtype": "m.text", "body": body},
+                 "m.relates_to": {"rel_type": "m.replace", "event_id": target}}})
+    }
+
+    #[test]
+    fn latest_edit_wins() {
+        // newest first
+        let events = vec![
+            edit("e3", "@ai:s", "$a", "To break into tech in 2026, start"),
+            msg("other", "@mom:s", 900),
+            edit("e2", "@ai:s", "$a", "To break into tech in 2026"),
+            edit("e1", "@ai:s", "$a", "To break into"),
+            edit("x", "@mom:s", "$b", "hi again"),
+        ];
+        let e = latest_edits(&events);
+        assert_eq!(e.len(), 2);
+        assert_eq!(
+            e["$a"],
+            ("@ai:s", "To break into tech in 2026, start".to_owned())
+        );
+        assert_eq!(e["$b"], ("@mom:s", "hi again".to_owned()));
     }
 
     #[test]

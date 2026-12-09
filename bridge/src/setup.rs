@@ -1,0 +1,308 @@
+//! In-app WhatsApp linking through a chat with the bridge account (Option A).
+//!
+//! A Bens Chat user makes a chat with the bridge account and sends
+//! `connect whatsapp +<number>`. The bridge starts mautrix's pairing-code
+//! login for the user's puppet, replies with the 8-character code, and waits
+//! (in the background) until the code is entered in WhatsApp → Linked
+//! devices → "Link with phone number instead". From then on Phase 4 takes
+//! over: portal rooms appear and become Bens Chat chats.
+//!
+//! Only messages in chats that are *not* bridged are looked at, and only the
+//! commands below are answered; everything else is ignored.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bens_chat_shared::Message;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::State;
+use crate::cli::ensure_puppet;
+use crate::provision::Provision;
+
+/// Give up on a login nobody finishes.
+const LINK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const NETWORK: &str = "whatsapp";
+
+const HELP: &str = "I can connect your WhatsApp to Bens Chat.\n\
+\n\
+• connect whatsapp +<your number> — e.g. connect whatsapp +1 555 123 4567 (with country code)\n\
+• whatsapp status — is it connected?\n\
+• disconnect whatsapp — stop bridging\n\
+\n\
+Use a chat with just you and me: the pairing code is shown here.";
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    /// The phone number as typed, without spaces (None: not given).
+    Connect(Option<String>),
+    Disconnect,
+    Status,
+    Help,
+}
+
+pub fn parse(text: &str) -> Option<Command> {
+    let lower = text.trim().trim_start_matches('/').to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    Some(match words.as_slice() {
+        ["help"] => Command::Help,
+        ["connect" | "link", "whatsapp" | "wa", rest @ ..] => {
+            Command::Connect((!rest.is_empty()).then(|| rest.concat()))
+        }
+        ["disconnect" | "unlink", "whatsapp" | "wa"] => Command::Disconnect,
+        ["whatsapp" | "wa", "status"] | ["status"] => Command::Status,
+        _ => return None,
+    })
+}
+
+/// `+1 (555) 123-4567` → `+15551234567`. WhatsApp needs the country code.
+pub fn normalize_phone(raw: &str) -> Result<String, String> {
+    if let Some(c) = raw
+        .chars()
+        .find(|c| !(c.is_ascii_digit() || "+-(). ".contains(*c)))
+    {
+        return Err(format!("“{raw}” doesn't look like a phone number ({c:?})"));
+    }
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if !(8..=15).contains(&digits.len()) {
+        return Err(format!(
+            "“{raw}” doesn't look like a full phone number — include the country code, e.g. +1 555 123 4567"
+        ));
+    }
+    Ok(format!("+{digits}"))
+}
+
+/// Handle `msg` if it is a setup command in a non-bridged chat. Returns
+/// whether it was one.
+pub async fn handle(st: &Arc<State>, msg: &Message) -> Result<bool, crate::Error> {
+    let (Some(parent), Some(text)) = (
+        msg.parent_id,
+        msg.content.get("text").and_then(Value::as_str),
+    ) else {
+        return Ok(false);
+    };
+    if msg.sender_name == st.bc.user() {
+        return Ok(false);
+    }
+    let Some(cmd) = parse(text) else {
+        return Ok(false);
+    };
+    let user = msg.sender_name.clone();
+    tracing::info!(user, ?cmd, "setup command");
+    let reply_text = match cmd {
+        Command::Help => HELP.to_owned(),
+        Command::Connect(None) => {
+            "Send your WhatsApp number with the country code, e.g.\nconnect whatsapp +1 555 123 4567"
+                .to_owned()
+        }
+        Command::Connect(Some(raw)) => match normalize_phone(&raw) {
+            Err(e) => e,
+            Ok(phone) => return start_link(st, user, phone, parent).await.map(|()| true),
+        },
+        Command::Status => status(st, &user).await?,
+        Command::Disconnect => disconnect(st, &user).await?,
+    };
+    reply(st, parent, &reply_text).await?;
+    Ok(true)
+}
+
+async fn reply(st: &State, parent: Uuid, text: &str) -> Result<(), crate::Error> {
+    st.bc.send(Some(parent), json!({"text": text})).await?;
+    Ok(())
+}
+
+async fn prov(st: &State, user: &str) -> Result<Provision, crate::Error> {
+    let puppet = ensure_puppet(st, user).await?;
+    Provision::new(st, NETWORK, &puppet)
+}
+
+async fn status(st: &State, user: &str) -> Result<String, crate::Error> {
+    if st.linking.lock().unwrap().contains(user) {
+        return Ok("Connecting… enter the pairing code on your phone.".to_owned());
+    }
+    let logins = prov(st, user).await?.logins().await?;
+    Ok(if logins.is_empty() {
+        "WhatsApp isn't connected. Send: connect whatsapp +<your number>".to_owned()
+    } else {
+        let list: Vec<String> = logins
+            .iter()
+            .map(|l| format!("{} ({})", l.name, l.state.to_lowercase().replace('_', " ")))
+            .collect();
+        format!("WhatsApp connected: {}", list.join(", "))
+    })
+}
+
+async fn disconnect(st: &State, user: &str) -> Result<String, crate::Error> {
+    let p = prov(st, user).await?;
+    let logins = p.logins().await?;
+    if logins.is_empty() {
+        return Ok("WhatsApp isn't connected.".to_owned());
+    }
+    for l in &logins {
+        p.logout(&l.id).await?;
+        tracing::info!(user, login = l.id, "whatsapp logged out");
+    }
+    let names: Vec<&str> = logins.iter().map(|l| l.name.as_str()).collect();
+    Ok(format!(
+        "Disconnected WhatsApp ({}). Your existing chats stay, but no new messages will arrive.",
+        names.join(", ")
+    ))
+}
+
+/// Check, then run the login in the background (it waits for the phone).
+async fn start_link(
+    st: &Arc<State>,
+    user: String,
+    phone: String,
+    parent: Uuid,
+) -> Result<(), crate::Error> {
+    if !st.linking.lock().unwrap().insert(user.clone()) {
+        return reply(
+            st,
+            parent,
+            "Already connecting — enter the code I sent on your phone, or wait a few minutes and try again.",
+        )
+        .await;
+    }
+    let logins = match prov(st, &user).await {
+        Ok(p) => p.logins().await,
+        Err(e) => Err(e),
+    };
+    match logins {
+        Ok(l) if l.is_empty() => {}
+        other => {
+            st.linking.lock().unwrap().remove(&user);
+            let text = match other {
+                Ok(l) => format!(
+                    "WhatsApp is already connected ({}). Send “disconnect whatsapp” first to switch accounts.",
+                    l[0].name
+                ),
+                Err(e) => return Err(e),
+            };
+            return reply(st, parent, &text).await;
+        }
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        let res = tokio::time::timeout(LINK_TIMEOUT, link(&st, &user, &phone, parent)).await;
+        st.linking.lock().unwrap().remove(&user);
+        let text = match res {
+            Ok(Ok(())) => {
+                tracing::info!(user, "whatsapp linked");
+                format!(
+                    "✅ WhatsApp connected ({phone}). Your chats will show up in Bens Chat over the next minute or two, each with its last few messages."
+                )
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(user, "whatsapp link failed: {e}");
+                format!(
+                    "Couldn't connect WhatsApp: {e}\nSend “connect whatsapp {phone}” to try again."
+                )
+            }
+            Err(_) => {
+                tracing::warn!(user, "whatsapp link timed out");
+                format!(
+                    "The pairing code expired. Send “connect whatsapp {phone}” to get a new one."
+                )
+            }
+        };
+        if let Err(e) = reply(&st, parent, &text).await {
+            tracing::error!(user, "setup reply failed: {e}");
+        }
+    });
+    Ok(())
+}
+
+/// Drive mautrix's `phone` login: number → pairing code → wait for the phone.
+async fn link(st: &State, user: &str, phone: &str, parent: Uuid) -> Result<(), crate::Error> {
+    let p = prov(st, user).await?;
+    let mut step = p.start("phone").await?;
+    let mut shown: Option<String> = None;
+    loop {
+        let body = match step["type"].as_str().unwrap_or_default() {
+            "complete" => return Ok(()),
+            "user_input" => {
+                let mut out = serde_json::Map::new();
+                for f in step["user_input"]["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let id = f["id"].as_str().unwrap_or_default();
+                    if id != "phone_number" {
+                        return Err(
+                            format!("WhatsApp asked for {id:?}, which I can't answer").into()
+                        );
+                    }
+                    out.insert(id.to_owned(), phone.into());
+                }
+                Value::Object(out)
+            }
+            "display_and_wait" => {
+                let d = &step["display_and_wait"];
+                if d["type"] != "code" {
+                    return Err(format!("unexpected login step {:?}", d["type"]).into());
+                }
+                let code = d["data"].as_str().unwrap_or_default().to_owned();
+                if shown.as_ref() != Some(&code) {
+                    reply(st, parent, &code_message(&code)).await?;
+                    shown = Some(code);
+                }
+                json!({})
+            }
+            other => return Err(format!("unexpected login step {other:?}").into()),
+        };
+        step = p.submit(&step, body).await?;
+    }
+}
+
+fn code_message(code: &str) -> String {
+    format!(
+        "Your WhatsApp pairing code: {code}\n\
+         \n\
+         On your phone: WhatsApp → Settings → Linked devices → Link a device → \
+         “Link with phone number instead”, then enter the code. It expires in a few minutes."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands() {
+        assert_eq!(parse("help"), Some(Command::Help));
+        assert_eq!(parse(" /HELP "), Some(Command::Help));
+        assert_eq!(
+            parse("connect whatsapp +1 555 123 4567"),
+            Some(Command::Connect(Some("+15551234567".into())))
+        );
+        assert_eq!(parse("Connect WhatsApp"), Some(Command::Connect(None)));
+        assert_eq!(
+            parse("link wa 4915112345678"),
+            Some(Command::Connect(Some("4915112345678".into())))
+        );
+        assert_eq!(parse("disconnect whatsapp"), Some(Command::Disconnect));
+        assert_eq!(parse("whatsapp status"), Some(Command::Status));
+        assert_eq!(parse("status"), Some(Command::Status));
+        assert_eq!(parse("hey, can you help me?"), None);
+        assert_eq!(parse("connect"), None);
+        assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn phones() {
+        assert_eq!(
+            normalize_phone("+1(555)123-4567").as_deref(),
+            Ok("+15551234567")
+        );
+        assert_eq!(
+            normalize_phone("4915112345678").as_deref(),
+            Ok("+4915112345678")
+        );
+        assert!(normalize_phone("+1555").is_err());
+        assert!(normalize_phone("+1 555 abc 4567").is_err());
+        assert!(normalize_phone("+1234567890123456").is_err());
+    }
+}

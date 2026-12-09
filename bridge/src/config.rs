@@ -47,6 +47,11 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let _ = dotenvy::dotenv();
         let listen = var("LISTEN_ADDR", Some("0.0.0.0:29400"))?;
+        let bc_url = var("BENS_CHAT_URL", Some("http://localhost:9821"))?;
+        // The shared crate's Bot socket reads BENS_CHAT_URL itself and falls
+        // back to production; make sure it talks to the same server we do.
+        // SAFETY: runs once at startup, before any other thread exists.
+        unsafe { std::env::set_var("BENS_CHAT_URL", &bc_url) };
         Ok(Self {
             homeserver: var("HOMESERVER_URL", Some("http://localhost:8008"))?,
             server_name: var("SERVER_NAME", Some("bridge.local"))?,
@@ -56,7 +61,7 @@ impl Config {
                 .parse()
                 .map_err(|e| format!("bad LISTEN_ADDR {listen}: {e}"))?,
             database_url: var("DATABASE_URL", Some("sqlite://data/bridge/bridge.db"))?,
-            bc_url: var("BENS_CHAT_URL", Some("http://localhost:9821"))?,
+            bc_url,
             // the shared crate's Bot socket joins chats as this user
             bc_user: var("BENS_CHAT_USER", Some("t0"))?,
             bc_password: var("BENS_CHAT_PASSWORD", Some("aaa"))?,

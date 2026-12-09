@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -19,6 +19,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::State;
 use crate::db::now_ms;
+use crate::edits::{self, Pending};
 use crate::portal;
 
 #[derive(Clone)]
@@ -146,10 +147,11 @@ async fn ping(
 
 pub async fn run(mut rx: UnboundedReceiver<Value>, st: Arc<State>) {
     let mut names: HashMap<String, String> = HashMap::new();
+    let mut pending = Pending::default();
     portal::startup(&st).await;
     loop {
         // sleep until the next initial copy is due (or an hour, then re-check)
-        let wait = match st.db.next_copy_due().await {
+        let copy_wait = match st.db.next_copy_due().await {
             Ok(Some(t)) => Duration::from_millis((t - now_ms()).max(0) as u64),
             Ok(None) => Duration::from_secs(3600),
             Err(e) => {
@@ -157,15 +159,25 @@ pub async fn run(mut rx: UnboundedReceiver<Value>, st: Arc<State>) {
                 Duration::from_secs(60)
             }
         };
+        // ...or until the next coalesced edit is due
+        let edit_wait = pending
+            .next_due()
+            .map(|t| t.saturating_duration_since(Instant::now()));
+        let wait = edit_wait.map_or(copy_wait, |w| w.min(copy_wait));
         tokio::select! {
             ev = rx.recv() => {
                 let Some(ev) = ev else { break };
                 let id = ev["event_id"].as_str().unwrap_or("?").to_owned();
-                if let Err(e) = handle(&st, &ev, &mut names).await {
+                if let Err(e) = handle(&st, &ev, &mut names, &mut pending).await {
                     tracing::error!(event_id = id, "matrix → bens chat failed: {e}");
                 }
             }
-            _ = tokio::time::sleep(wait) => portal::run_due_copies(&st, &mut names).await,
+            _ = tokio::time::sleep(wait) => {
+                flush_edits(&st, &mut pending).await;
+                if copy_wait <= wait {
+                    portal::run_due_copies(&st, &mut names).await;
+                }
+            }
         }
     }
 }
@@ -174,11 +186,23 @@ async fn handle(
     st: &State,
     ev: &Value,
     names: &mut HashMap<String, String>,
+    pending: &mut Pending,
 ) -> Result<(), crate::Error> {
     match ev["type"].as_str() {
         Some("m.room.member") => on_member(st, ev).await,
-        Some("m.room.message") => on_message(st, ev, names).await,
+        Some("m.room.message") => on_message(st, ev, names, pending).await,
         _ => Ok(()),
+    }
+}
+
+/// Send the coalesced edits that are due.
+async fn flush_edits(st: &State, pending: &mut Pending) {
+    for (id, text) in pending.take_due(Instant::now()) {
+        match st.bc.edit(id, json!({"text": text})).await {
+            Ok(true) => tracing::info!(message = %id, "edit → bens chat"),
+            Ok(false) => tracing::warn!(message = %id, "edit rejected: no such message of ours"),
+            Err(e) => tracing::error!(message = %id, "edit → bens chat failed: {e}"),
+        }
     }
 }
 
@@ -209,7 +233,7 @@ async fn on_member(st: &State, ev: &Value) -> Result<(), crate::Error> {
 
 /// Text to post into Bens Chat for a Matrix message, or None to skip it.
 pub(crate) fn body_text(content: &Value) -> Option<String> {
-    // edits (phase 5) — skip so they don't show up as duplicate messages
+    // edits are applied to the original message (see `edits`), never posted
     if content["m.relates_to"]["rel_type"] == "m.replace" {
         return None;
     }
@@ -258,6 +282,7 @@ async fn on_message(
     st: &State,
     ev: &Value,
     names: &mut HashMap<String, String>,
+    pending: &mut Pending,
 ) -> Result<(), crate::Error> {
     let (Some(sender), Some(room), Some(event_id)) = (
         ev["sender"].as_str(),
@@ -284,24 +309,56 @@ async fn on_message(
     {
         return Ok(());
     }
+    if let Some((target, text)) = edits::edit_of(&ev["content"]) {
+        return on_edit(st, &chat, sender, target, text, names, pending).await;
+    }
     if st.db.event_seen(event_id).await? {
         return Ok(());
     }
     let Some(text) = body_text(&ev["content"]) else {
         return Ok(());
     };
-    let name = sender_name(st, sender, names).await;
+    let prefix = format!("{}: ", sender_name(st, sender, names).await);
     let id = st
         .bc
         .send(
             Some(chat.chat_id),
-            json!({"text": format!("{name}: {text}")}),
+            json!({"text": format!("{prefix}{text}")}),
         )
         .await?;
     st.db
-        .record_message(id, chat.chat_id, Some(event_id))
+        .record_incoming(id, chat.chat_id, event_id, sender, &prefix)
         .await?;
     tracing::info!(chat = %chat.chat_id, event_id, "{} → bens chat", chat.network);
+    Ok(())
+}
+
+/// Queue an edit of `target` (an event of this room) for its Bens Chat message.
+async fn on_edit(
+    st: &State,
+    chat: &crate::db::Chat,
+    sender: &str,
+    target: &str,
+    text: String,
+    names: &mut HashMap<String, String>,
+    pending: &mut Pending,
+) -> Result<(), crate::Error> {
+    let Some(t) = st.db.edit_target(target).await? else {
+        // e.g. an edit of a message from before the chat existed
+        tracing::debug!(target, "edit of a message we never bridged; skipping");
+        return Ok(());
+    };
+    // only the original sender may edit (rows from before edits have no sender)
+    if t.chat_id != chat.chat_id || t.sender.as_deref().is_some_and(|s| s != sender) {
+        tracing::warn!(target, sender, "edit from another sender or room; skipping");
+        return Ok(());
+    }
+    let prefix = match t.prefix {
+        Some(p) => p,
+        None => format!("{}: ", sender_name(st, sender, names).await),
+    };
+    pending.push(t.message_id, format!("{prefix}{text}"), Instant::now());
+    tracing::debug!(target, message = %t.message_id, "edit queued");
     Ok(())
 }
 
