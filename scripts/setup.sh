@@ -132,6 +132,8 @@ want = {
 }
 if name == 'whatsapp':
     want[('network', 'history_sync', 'max_initial_conversations')] = '50'
+    # no "WhatsApp Status Broadcast" room (and so no Bens Chat chat for it)
+    want[('network', 'enable_status_broadcast')] = 'false'
 elif name == 'gmessages':
     want[('network', 'initial_chat_sync_count')] = '50'
 # ---- one portal room per login, also for groups: every Bens Chat user gets

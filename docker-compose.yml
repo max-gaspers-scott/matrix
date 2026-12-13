@@ -13,6 +13,10 @@ services:
     <<: *common
     image: ghcr.io/matrix-construct/tuwunel:latest
     command: ["-c", "/etc/tuwunel.toml"]
+    # also read by the image's built-in healthcheck (`tuwunel --health-check`)
+    environment:
+      TUWUNEL_CONFIG: /etc/tuwunel.toml
+    mem_limit: 512m
     # Thread pools size themselves from the visible CPU count; cap it so a
     # many-core host doesn't inflate RAM (a 1-2 vCPU VPS gets this anyway).
     cpus: 2
@@ -28,6 +32,8 @@ services:
     <<: *common
     image: dock.mau.dev/mautrix/whatsapp:latest
     volumes: ["./config/whatsapp:/data"]
+    # first-link history sync spikes; ~15-30 MB per login when idle
+    mem_limit: 512m
     depends_on: [tuwunel]
     networks: [matrix]
 
@@ -35,6 +41,7 @@ services:
     <<: *common
     image: dock.mau.dev/mautrix/gmessages:latest
     volumes: ["./config/gmessages:/data"]
+    mem_limit: 256m
     depends_on: [tuwunel]
     networks: [matrix]
 
@@ -45,7 +52,8 @@ services:
     build:
       context: ./bridge
       additional_contexts:
-        shared: /home/mgs/bens_chat/shared
+        # the bens_chat repo's shared crate; set BENS_CHAT_SHARED on the server
+        shared: ${BENS_CHAT_SHARED:-/home/mgs/bens_chat/shared}
     image: bc-bridge:latest
     user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
     env_file: .env
@@ -58,12 +66,15 @@ services:
       GMESSAGES_PROVISION_URL: http://gmessages:29336
       RUST_LOG: ${RUST_LOG:-bc_bridge=info}
     volumes: ["./data/bridge:/data"]
+    mem_limit: 128m
     depends_on: [tuwunel]
     networks: [matrix, benschat]
 
 networks:
   matrix: {}
-  # The Bens Chat backend's compose network (service `app`, port 8081).
+  # The Bens Chat backend's compose network (service `app`, port 8081):
+  # `<compose project>_default`. Local dev: bens_chat_default. On the
+  # server set BENS_CHAT_NETWORK (see `docker network ls`).
   benschat:
     external: true
-    name: bens_chat_default
+    name: ${BENS_CHAT_NETWORK:-bens_chat_default}
