@@ -2,15 +2,15 @@
 
 > Handoff document for an agent picking up this work. Read it fully before writing code.
 
-## Status (2026-12-09, updated session 5)
+## Status (2026-12-13, updated session 7)
 
 | Phase | State |
 |---|---|
 | 1. Infra (homeserver + bridges) | **Done** — stack runs; real WhatsApp QR link done 2026-11-28, relinked fresh 2026-12-04 (user's phone, Bens Chat user `bridgetest`) |
 | 2. Bridge service skeleton | **Done** — `bridge/`, in compose |
 | 3. Text messages both directions | **Done, confirmed end to end on real WhatsApp 2026-12-04** (Bens Chat → Dad/Brian arrived on the phone, replies came back) |
-| 4. Account linking + auto-created chats + initial chat copy | Linking: **CLI done** (`bc-bridge link`); **in-app via setup chat built 2026-12-09, not yet tested end to end** (Phase 4 → "In-app linking"). Auto chat creation + initial copy + backfill cap: **done and tested on real WhatsApp 2026-12-04** (original dates correct). A settings-page UI (Option B) is later |
-| 5. Replies, media, edits, reactions | **Next: edits** — the user's backend + frontend part landed (bens_chat `801d598`); **bridge side built 2026-12-09, unit-tested, backend rebuilt; not yet tested on real WhatsApp** (see Phase 5 → "Edits" → test steps). Connect 4 is broken by the route change — accepted by the user for now. Rest not started (media → `[image] name` placeholder) |
+| 4. Account linking + auto-created chats + initial chat copy | **Done, tested on real WhatsApp 2026-12-13**: in-app linking (chat with `msg_bot`, `connect whatsapp +<number>`, pairing code), 15 chats auto-created with initial copy, relink handover, `split_portals` on. CLI `bc-bridge link` still works. A settings-page UI (Option B) is later |
+| 5. Replies, media, edits, reactions | **Edits WhatsApp → Bens Chat done, tested 2026-12-13** (Meta AI answer grows in place; human edits). Two-way chat with friends confirmed. Rest not started (replies, media → `[image] name` placeholder, Bens Chat → WhatsApp edits, deletes, reactions) |
 
 ## What exists now (session 2)
 
@@ -95,6 +95,17 @@ Network-specific options live under `network:` (4-space indent; `mxmain/config.g
 - **Outgoing didn't work:** the shared crate's `BASE_URL` had been switched to production (`https://bens-chat.team-stingray.com`, bens_chat `43bc654`), so the bridge's `Bot` socket was listening on **prod** as `t0`. The user switched it back to `localhost:9821` locally (uncommitted) → works. Proper fix stays on the blockers list (URL from env).
 - `docker-compose.yml`: `RUST_LOG` is now `${RUST_LOG:-bc_bridge=info}`, so `RUST_LOG=bc_bridge=debug docker compose up -d bridge` works.
 - **Edits are lost:** Meta AI streams its answer as one message + ~15 `m.replace` edits (up to ~2,000 chars); the bridge skips edits (`incoming.rs`), so only the first fragment (`To break into tech in`) reached Bens Chat. Same for any human edit. Agreed fix: real edits (Phase 5 → "Edits"). Meta AI also sends a few empty-body `m.room.message` events (citations) — the bridge should skip empty bodies.
+
+### Session 6 (2026-12-12): in-app linking tested, relink handover, split portals
+- **In-app linking works** (`t4`, pairing code) after `docker compose pull whatsapp` (Dec 3 image: `missing <link_code_pairing_wrapped_primary_ephemeral_pub>` on the phone's reply; many failed attempts may also have rate-limited). Earlier attempts used `4107397474` without the `1` → read as `+41` (Switzerland) → "can't link device". TODO: echo the parsed number + country before starting; `cancel` for a pending attempt (one attempt per user blocks retries for ~3.5 min).
+- **Relink bug, fixed:** mautrix reuses portal rooms when the same WhatsApp account logs in again (here: phone previously linked as `bridgetest`, now `t4`); the bridge saw them as already mapped and created nothing. `portal::auto_create` now hands a mapped room to the new user when the old owner's puppet is no longer joined (mautrix kicks it on logout): new chat + initial copy, old mapping and its message ids deleted, a note posted in the old chat. If the old puppet is still joined (shared group portal) it logs a warning and skips. Verified live: 12 rooms moved from `bridgetest` to `t4` on restart via the startup sweep.
+- **`bridge.split_portals: true`** in `setup.sh` (both bridges): with the default `false`, a WhatsApp group shared by two Bens Chat users is one room, so the second user never gets a chat. mautrix calls flipping it with existing portals irreversible, so `setup.sh` refuses while `<bridge>.db` exists and the setting is off — needs the fresh start (Phase 4 test steps). **Not yet applied to the running stack.**
+- WhatsApp Status Broadcast gets a chat (`WhatsApp Status Broadcast (WhatsApp)`); probably should be skipped. `tuwunel` shows `unhealthy` in `docker compose ps` while working — check its healthcheck.
+
+### Session 7 (2026-12-13): dedicated bridge account + fresh start
+- Bridge account is now **`msg_bot`** (exists on prod; created locally via `POST /users` with the same password). `BENS_CHAT_USER` / `BENS_CHAT_PASSWORD` are **required** (no `t0`/`aaa` fallback) and live only in the git-ignored `.env`; `config.rs` copies the password into `BOT_PASSWORD` for the shared crate's socket. Users link by adding **`msg_bot`** (not `t0`) to a chat.
+- Fresh start done locally (needed because existing chats were created by `t0`, so `msg_bot` couldn't post/edit there, and for `split_portals`): t4's WhatsApp login was already `BAD_CREDENTIALS` and was logged out via provisioning; `data/tuwunel`, `data/bridge`, bridge DBs wiped; `setup.sh` re-run → `split_portals: true` on both bridges. Stack up, bridge `bot socket connected as msg_bot`. Relinked as `t4` 2026-12-13: 15 chats posted by `msg_bot`, messages both ways with friends, Meta AI edits grow in place (coalesced into one PATCH). Old `t0`-created chats remain in the local Bens Chat DB (leftovers, not bridged). **Production: back up `data/bridge/` with Postgres; never wipe one without the other** (the bridge DB maps rooms → Bens Chat chats; losing it duplicates every chat).
+- bens_chat (user's side): `POST /users` returns the new user's `password_hash` in its response — reported.
 
 ### Findings for later phases
 - **Google Messages login is cookie-based now**: the gmessages bridge only offers the `google` flow (`cookies` step: SSID, APISID, SAPISID, OSID, … from accounts.google.com), then an emoji confirmation on the phone. No QR flow. The CLI prompts for the cookies, but an in-app UX will need a browser-side cookie grab or a manual paste form. Not tested.

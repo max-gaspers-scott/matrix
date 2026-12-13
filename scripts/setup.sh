@@ -134,6 +134,15 @@ if name == 'whatsapp':
     want[('network', 'history_sync', 'max_initial_conversations')] = '50'
 elif name == 'gmessages':
     want[('network', 'initial_chat_sync_count')] = '50'
+# ---- one portal room per login, also for groups: every Bens Chat user gets
+# their own chat (bridge.split_portals, mautrix/go example config). mautrix
+# calls changing it with existing portals irreversible and destructive, so
+# only switch it on a fresh install (no bridge DB yet).
+import os
+if get(['bridge', 'split_portals']) != 'true' and os.path.exists(os.path.join(os.path.dirname(path), f'{name}.db')):
+    sys.exit(f"{path}: bridge.split_portals is off and {name}.db exists. "
+             "Turning it on needs a fresh start (see PLAN.md, Phase 4 test steps): wipe the bridge DBs first.")
+want[('bridge', 'split_portals')] = 'true'
 for k, v in want.items():
     set_key(list(k), v)
 
