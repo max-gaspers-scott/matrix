@@ -45,32 +45,29 @@ services:
     depends_on: [tuwunel]
     networks: [matrix]
 
-  # Our Rust appservice. Admin commands:
-  #   docker compose exec bridge /bc-bridge help
+  # Our Rust appservice, prebuilt on Docker Hub (scripts/release-bridge.sh);
+  # the server only pulls it. Local dev builds it (docker-compose.local.yml).
+  # Admin commands:  docker compose exec bridge /bc-bridge help
   bridge:
     <<: *common
-    build: ./bridge
-    image: bc-bridge:latest
+    image: ${BRIDGE_IMAGE:-maxthemerman/bc-bridge:0.1.0}
     user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
     env_file: .env
     environment:
       HOMESERVER_URL: http://tuwunel:8008
       LISTEN_ADDR: 0.0.0.0:29400
       DATABASE_URL: sqlite:///data/bridge.db
-      BENS_CHAT_URL: http://app:8081
+      # Bens Chat is reached like any other client: through its public
+      # address (Cloudflare). Local dev overrides this in
+      # docker-compose.local.yml (see .env: COMPOSE_FILE).
+      BENS_CHAT_URL: ${BENS_CHAT_URL:-https://bens-chat.team-stingray.com}
       WHATSAPP_PROVISION_URL: http://whatsapp:29318
       GMESSAGES_PROVISION_URL: http://gmessages:29336
       RUST_LOG: ${RUST_LOG:-bc_bridge=info}
     volumes: ["./data/bridge:/data"]
     mem_limit: 128m
     depends_on: [tuwunel]
-    networks: [matrix, benschat]
+    networks: [matrix]
 
 networks:
   matrix: {}
-  # The Bens Chat backend's compose network (service `app`, port 8081):
-  # `<compose project>_default`. Local dev: bens_chat_default. On the
-  # server set BENS_CHAT_NETWORK (see `docker network ls`).
-  benschat:
-    external: true
-    name: ${BENS_CHAT_NETWORK:-bens_chat_default}
