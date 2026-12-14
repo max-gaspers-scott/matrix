@@ -214,7 +214,9 @@ dependencies = [
 
 [[package]]
 name = "bens-chat-shared"
-version = "0.2.3"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "974fc6f6d5d1d8e480e97b3deeafae26eda335a3d2c35a116b6f48b88db76f6e"
 dependencies = [
  "chrono",
  "futures-util",

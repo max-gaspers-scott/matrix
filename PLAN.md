@@ -138,7 +138,7 @@ A Beeper-like setup: users of **Bens Chat** (the user's own Rust chat app) see t
 | `/home/mgs/bens_chat/shared/src/lib.rs` | Shared crate `bens-chat-shared` (structs + `Bot`). Read-only for us. |
 | `/home/mgs/bens_chat/backend/src/` | Chat app backend (axum + socketioxide + Postgres). Read-only for us. |
 
-Depend on the shared crate by path: `bens-chat-shared = { path = "/home/mgs/bens_chat/shared" }`.
+Depend on the shared crate from crates.io: `bens-chat-shared = "0.2.4"` (since 2026-12-13; `Cargo.lock` pins the exact version). The source is still `/home/mgs/bens_chat/shared`.
 
 ## How Bens Chat works (findings from reading the code)
 
@@ -240,7 +240,7 @@ Resource settings: federation off, SQLite (no Postgres for bridges), history bac
 - **Done when:** the user can log into the homeserver with any Matrix client, link WhatsApp via the bridge bot QR, and send/receive a message. Record measured idle RAM (`docker stats`) here.
 
 ### Phase 2 — Bridge service skeleton (`/home/mgs/matrix/bridge/`)
-- Cargo project, depends on `bens-chat-shared` by path.
+- Cargo project, depends on `bens-chat-shared` (by path until 2026-12-13, now crates.io).
 - Appservice registration YAML for the bridge service; axum endpoint for transactions; puppet user provisioning (register `@bc_*` users via appservice).
 - SQLite schema + migrations.
 - `Bot::no_responce` thread → channel → worker (logs only for now).
@@ -341,16 +341,15 @@ Goal: when a WhatsApp message is edited (a person fixing a typo, or Meta AI stre
 ### Deploying to the production server (runbook, 2026-12-13)
 Bens Chat already runs there from `prod.yaml` (service `app`, port 8081; Cloudflare Tunnel → `127.0.0.1:9821`). The bridge stack runs next to it and is never exposed: tuwunel listens on `127.0.0.1:8008` only, nothing else publishes a port.
 1. **`msg_bot` exists on prod** (done). It must be a normal account; users add it to a chat to link.
-2. **Code on the server:** clone this repo, plus the bens_chat repo (the bridge image builds against `shared/`). Use the same bens_chat commit the prod app was built from.
+2. **Code on the server:** clone this repo. The bridge gets `bens-chat-shared` from crates.io (since 2026-12-13), so the bens_chat repo isn't needed.
 3. **`.env`** (git-ignored, `chmod 600`): run `scripts/setup.sh` once to generate secrets, configs and registrations (it also sets `split_portals`, the backfill caps and no status broadcast). Then add:
    - `BENS_CHAT_USER=msg_bot`, `BENS_CHAT_PASSWORD='…'` (required; the bridge refuses to start without them)
    - `BENS_CHAT_NETWORK=<prod compose project>_default` (`docker network ls`; prod.yaml's project is named after its folder unless `-p`/`name:` is set)
-   - `BENS_CHAT_SHARED=/path/to/bens_chat/shared`
 4. `docker compose up -d --build`. Check: `docker compose ps` (tuwunel `healthy`), `docker compose logs bridge` → `bridge running … bens_chat_user="msg_bot"` and `bot socket connected as msg_bot`.
 5. Smoke test with one account: chat with `msg_bot` → `connect whatsapp +<number>` → chats appear → message both ways.
 6. **Backups:** `scripts/backup.sh /path/to/backups` nightly (cron, e.g. 04:00; stops the stack ~10 s, keeps 14, file is `0600` because it holds `.env`), at the same time as a Postgres `pg_dump`. Restore both together: `data/bridge` maps rooms to Bens Chat chat ids, so restoring one without the other duplicates or orphans chats. Copy backups off the server.
 7. **Memory limits** (compose): tuwunel 512m, whatsapp 512m, gmessages 256m, bridge 128m; logs rotate at 3×10 MB per container. Measured locally with one login: tuwunel ~90 MB, whatsapp 17 MB, gmessages 13 MB, bridge 5 MB.
-8. **Updates:** images are `:latest`. `docker compose pull && docker compose up -d` when WhatsApp breaks (the pairing failure on 2026-12-12 was fixed by pulling); back up first. Rebuild the bridge (`up -d --build`) after shared-crate changes.
+8. **Updates:** images are `:latest`. `docker compose pull && docker compose up -d` when WhatsApp breaks (the pairing failure on 2026-12-12 was fixed by pulling); back up first. After a new `bens-chat-shared` release: `cargo update -p bens-chat-shared` in `bridge/`, commit `Cargo.lock`, then `up -d --build`.
 9. **Never** wipe `data/bridge` (or tuwunel / the mautrix DBs) on prod without wiping or cleaning the Bens Chat side too, and never flip `split_portals` back.
 
 ## Blockers / pending changes owned by the user (do not implement)

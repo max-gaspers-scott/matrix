@@ -49,11 +49,7 @@ services:
   #   docker compose exec bridge /bc-bridge help
   bridge:
     <<: *common
-    build:
-      context: ./bridge
-      additional_contexts:
-        # the bens_chat repo's shared crate; set BENS_CHAT_SHARED on the server
-        shared: ${BENS_CHAT_SHARED:-/home/mgs/bens_chat/shared}
+    build: ./bridge
     image: bc-bridge:latest
     user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
     env_file: .env
