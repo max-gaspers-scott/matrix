@@ -8,11 +8,12 @@ mod edits;
 mod incoming;
 mod matrix;
 mod outgoing;
+mod phone;
 mod portal;
 mod provision;
 mod setup;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,8 +26,9 @@ pub struct State {
     pub db: db::Db,
     pub mx: matrix::Matrix,
     pub bc: benschat::BensChat,
-    /// Bens Chat users with a WhatsApp login in progress (`setup`).
-    pub linking: Mutex<HashSet<String>>,
+    /// Bens Chat users with a WhatsApp login in progress (`setup`), with
+    /// the handle to cancel it (None while it is still being started).
+    pub linking: Mutex<HashMap<String, Option<tokio::task::AbortHandle>>>,
 }
 
 async fn state() -> Result<Arc<State>, Error> {
@@ -40,7 +42,7 @@ async fn state() -> Result<Arc<State>, Error> {
         bc: benschat::BensChat::new(&cfg, http),
         db,
         cfg,
-        linking: Mutex::new(HashSet::new()),
+        linking: Mutex::new(HashMap::new()),
     }))
 }
 

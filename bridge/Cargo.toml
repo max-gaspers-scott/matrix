@@ -9,7 +9,7 @@ name = "bc-bridge"
 path = "src/main.rs"
 
 [dependencies]
-bens-chat-shared = { path = "/home/mgs/bens_chat/shared" }
+bens-chat-shared = "0.2.4"
 tokio = { version = "1", features = ["rt", "macros", "sync", "net", "signal", "time", "io-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 # same major as the shared crate so only one copy is linked

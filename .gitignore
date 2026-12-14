@@ -4,3 +4,4 @@ config/registrations/
 config/whatsapp/
 config/gmessages/
 config/tuwunel.toml
+backups/

@@ -28,6 +28,7 @@ const NETWORK: &str = "whatsapp";
 const HELP: &str = "I can connect your WhatsApp to Bens Chat.\n\
 \n\
 • connect whatsapp +<your number> — e.g. connect whatsapp +1 555 123 4567 (with country code)\n\
+• cancel — stop a connection that's waiting for the pairing code\n\
 • whatsapp status — is it connected?\n\
 • disconnect whatsapp — stop bridging\n\
 \n\
@@ -37,6 +38,7 @@ Use a chat with just you and me: the pairing code is shown here.";
 pub enum Command {
     /// The phone number as typed, without spaces (None: not given).
     Connect(Option<String>),
+    Cancel,
     Disconnect,
     Status,
     Help,
@@ -50,6 +52,7 @@ pub fn parse(text: &str) -> Option<Command> {
         ["connect" | "link", "whatsapp" | "wa", rest @ ..] => {
             Command::Connect((!rest.is_empty()).then(|| rest.concat()))
         }
+        ["cancel"] | ["cancel", "whatsapp" | "wa"] => Command::Cancel,
         ["disconnect" | "unlink", "whatsapp" | "wa"] => Command::Disconnect,
         ["whatsapp" | "wa", "status"] | ["status"] => Command::Status,
         _ => return None,
@@ -70,7 +73,27 @@ pub fn normalize_phone(raw: &str) -> Result<String, String> {
             "“{raw}” doesn't look like a full phone number — include the country code, e.g. +1 555 123 4567"
         ));
     }
+    let Some((code, country, national)) = crate::phone::split(&digits) else {
+        return Err(format!(
+            "I don't recognise the country code in “{raw}”. Start with + and your country code, e.g. +1 555 123 4567"
+        ));
+    };
+    if crate::phone::suspicious(code, national) {
+        return Err(format!(
+            "“{raw}” reads as +{code} {national} ({country}), but numbers there don't start with 0 after the country code. \
+             Did you leave out your country code? e.g. +1 555 123 4567"
+        ));
+    }
     Ok(format!("+{digits}"))
+}
+
+/// `+14107397474` → `+1 4107397474 (US/Canada)`, for messages.
+pub fn describe_phone(phone: &str) -> String {
+    let digits = phone.trim_start_matches('+');
+    match crate::phone::split(digits) {
+        Some((code, country, national)) => format!("+{code} {national} ({country})"),
+        None => phone.to_owned(),
+    }
 }
 
 /// Handle `msg` if it is a setup command in a non-bridged chat. Returns
@@ -100,6 +123,7 @@ pub async fn handle(st: &Arc<State>, msg: &Message) -> Result<bool, crate::Error
             Err(e) => e,
             Ok(phone) => return start_link(st, user, phone, parent).await.map(|()| true),
         },
+        Command::Cancel => cancel(st, &user),
         Command::Status => status(st, &user).await?,
         Command::Disconnect => disconnect(st, &user).await?,
     };
@@ -118,8 +142,10 @@ async fn prov(st: &State, user: &str) -> Result<Provision, crate::Error> {
 }
 
 async fn status(st: &State, user: &str) -> Result<String, crate::Error> {
-    if st.linking.lock().unwrap().contains(user) {
-        return Ok("Connecting… enter the pairing code on your phone.".to_owned());
+    if st.linking.lock().unwrap().contains_key(user) {
+        return Ok(
+            "Connecting… enter the pairing code on your phone (or send “cancel”).".to_owned(),
+        );
     }
     let logins = prov(st, user).await?.logins().await?;
     Ok(if logins.is_empty() {
@@ -150,6 +176,22 @@ async fn disconnect(st: &State, user: &str) -> Result<String, crate::Error> {
     ))
 }
 
+/// Stop a pending login: the background task is aborted, which also drops
+/// its open request to mautrix, so the pairing code stops working.
+fn cancel(st: &State, user: &str) -> String {
+    match st.linking.lock().unwrap().remove(user) {
+        Some(handle) => {
+            if let Some(h) = handle {
+                h.abort();
+            }
+            tracing::info!(user, "whatsapp link cancelled");
+            "Cancelled. The pairing code I sent won't work any more; send “connect whatsapp +<number>” to start again."
+                .to_owned()
+        }
+        None => "There's no WhatsApp connection waiting to be cancelled.".to_owned(),
+    }
+}
+
 /// Check, then run the login in the background (it waits for the phone).
 async fn start_link(
     st: &Arc<State>,
@@ -157,11 +199,19 @@ async fn start_link(
     phone: String,
     parent: Uuid,
 ) -> Result<(), crate::Error> {
-    if !st.linking.lock().unwrap().insert(user.clone()) {
+    let busy = {
+        let mut linking = st.linking.lock().unwrap();
+        let busy = linking.contains_key(&user);
+        if !busy {
+            linking.insert(user.clone(), None);
+        }
+        busy
+    };
+    if busy {
         return reply(
             st,
             parent,
-            "Already connecting — enter the code I sent on your phone, or wait a few minutes and try again.",
+            "Already connecting — enter the code I sent on your phone, or send “cancel” to start over.",
         )
         .await;
     }
@@ -183,8 +233,13 @@ async fn start_link(
             return reply(st, parent, &text).await;
         }
     }
-    let st = st.clone();
-    tokio::spawn(async move {
+    if !st.linking.lock().unwrap().contains_key(&user) {
+        return Ok(()); // cancelled while we were checking
+    }
+    let task_st = st.clone();
+    let task_user = user.clone();
+    let task = tokio::spawn(async move {
+        let (st, user) = (task_st, task_user);
         let res = tokio::time::timeout(LINK_TIMEOUT, link(&st, &user, &phone, parent)).await;
         st.linking.lock().unwrap().remove(&user);
         let text = match res {
@@ -211,6 +266,10 @@ async fn start_link(
             tracing::error!(user, "setup reply failed: {e}");
         }
     });
+    // still reserved unless it already finished (or was cancelled meanwhile)
+    if let Some(slot) = st.linking.lock().unwrap().get_mut(&user) {
+        *slot = Some(task.abort_handle());
+    }
     Ok(())
 }
 
@@ -246,7 +305,7 @@ async fn link(st: &State, user: &str, phone: &str, parent: Uuid) -> Result<(), c
                 }
                 let code = d["data"].as_str().unwrap_or_default().to_owned();
                 if shown.as_ref() != Some(&code) {
-                    reply(st, parent, &code_message(&code)).await?;
+                    reply(st, parent, &code_message(&code, phone)).await?;
                     shown = Some(code);
                 }
                 json!({})
@@ -257,12 +316,14 @@ async fn link(st: &State, user: &str, phone: &str, parent: Uuid) -> Result<(), c
     }
 }
 
-fn code_message(code: &str) -> String {
+fn code_message(code: &str, phone: &str) -> String {
     format!(
-        "Your WhatsApp pairing code: {code}\n\
+        "Your WhatsApp pairing code for {}: {code}\n\
          \n\
          On your phone: WhatsApp → Settings → Linked devices → Link a device → \
-         “Link with phone number instead”, then enter the code. It expires in a few minutes."
+         “Link with phone number instead”, then enter the code. It expires in a few minutes.\n\
+         Wrong number? Send “cancel”.",
+        describe_phone(phone)
     )
 }
 
@@ -284,6 +345,8 @@ mod tests {
             Some(Command::Connect(Some("4915112345678".into())))
         );
         assert_eq!(parse("disconnect whatsapp"), Some(Command::Disconnect));
+        assert_eq!(parse("Cancel"), Some(Command::Cancel));
+        assert_eq!(parse("cancel whatsapp"), Some(Command::Cancel));
         assert_eq!(parse("whatsapp status"), Some(Command::Status));
         assert_eq!(parse("status"), Some(Command::Status));
         assert_eq!(parse("hey, can you help me?"), None);
@@ -304,5 +367,11 @@ mod tests {
         assert!(normalize_phone("+1555").is_err());
         assert!(normalize_phone("+1 555 abc 4567").is_err());
         assert!(normalize_phone("+1234567890123456").is_err());
+        // US number without the 1: reads as Switzerland with a leading 0
+        let e = normalize_phone("4107397474").unwrap_err();
+        assert!(e.contains("Switzerland") && e.contains("country code"), "{e}");
+        assert!(normalize_phone("+800 1234 5678").is_err()); // unknown code
+        assert_eq!(normalize_phone("+39 06 1234 5678").as_deref(), Ok("+390612345678"));
+        assert_eq!(describe_phone("+14107397474"), "+1 4107397474 (US/Canada)");
     }
 }

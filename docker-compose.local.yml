@@ -1,0 +1,19 @@
+# Local development only: build the bridge from source, and talk to the Bens
+# Chat backend running on this machine directly over its Docker network,
+# since it isn't behind Cloudflare.
+# Enable it with this line in .env (git-ignored, so the server never loads it):
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml
+services:
+  bridge:
+    # build from source instead of pulling the release image
+    build: ./bridge
+    image: bc-bridge:dev
+    environment:
+      BENS_CHAT_URL: http://app:8081
+    networks: [matrix, benschat]
+
+networks:
+  # the bens_chat repo's compose network (`docker network ls`)
+  benschat:
+    external: true
+    name: ${BENS_CHAT_NETWORK:-bens_chat_default}

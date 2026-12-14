@@ -5,7 +5,9 @@
 //!   room), the room's state decides: a mautrix portal (`m.bridge` state, not
 //!   a space) gets a chat created by the bridge account, the owner added, and
 //!   the mapping stored. Anything else (the bridge's management room, the
-//!   personal space) is remembered in `ignored_rooms`.
+//!   personal space) is remembered in `ignored_rooms`. A mapped room whose
+//!   owner's puppet has left and another user's puppet was invited (the same
+//!   remote account linked again) moves to a new chat for the new owner.
 //! - The initial copy runs `initial_copy_delay_secs` later (so mautrix's
 //!   backfill has landed): the last `INITIAL_COPY` messages from before the
 //!   chat existed, oldest first, as `(<Mon D>) <name>: <text>`, then any
@@ -93,6 +95,14 @@ pub fn classify(state: &[Value], puppet: &str) -> Result<PortalInfo, &'static st
     Ok(PortalInfo { network, name })
 }
 
+/// `user`'s membership in a room, from its full state.
+pub fn membership<'a>(state: &'a [Value], user: &str) -> Option<&'a str> {
+    state
+        .iter()
+        .find(|e| e["type"] == "m.room.member" && e["state_key"] == user)
+        .and_then(|e| e["content"]["membership"].as_str())
+}
+
 /// Create (once) the Bens Chat chat for a room `puppet` is in. Events in the
 /// room older than `pivot_ms` count as history.
 pub async fn auto_create(
@@ -101,18 +111,41 @@ pub async fn auto_create(
     puppet: &str,
     pivot_ms: i64,
 ) -> Result<(), crate::Error> {
-    if st.db.chat_by_room(room_id).await?.is_some() || st.db.room_ignored(room_id).await? {
+    if st.db.room_ignored(room_id).await? {
         return Ok(());
     }
+    let existing = st.db.chat_by_room(room_id).await?;
     let Some(owner) = st.db.user_by_matrix(puppet).await? else {
-        tracing::warn!(
-            room_id,
-            puppet,
-            "puppet has no Bens Chat user; not creating a chat"
-        );
+        if existing.is_none() {
+            tracing::warn!(
+                room_id,
+                puppet,
+                "puppet has no Bens Chat user; not creating a chat"
+            );
+        }
         return Ok(());
     };
+    if existing.as_ref().is_some_and(|c| c.owner == owner) {
+        return Ok(());
+    }
     let state = st.mx.room_state(room_id, puppet).await?;
+    if let Some(old) = &existing {
+        // mautrix reuses portal rooms when the same remote account logs in
+        // again (relink, or a new Bens Chat user linking the same phone). If
+        // the previous owner's puppet has left, the room is now the new
+        // owner's: give them a fresh chat. If it is still joined, the room is
+        // shared (group portal without split_portals) and stays with them.
+        let old_puppet = st.mx.puppet_id(&old.owner);
+        if membership(&state, &old_puppet) == Some("join") {
+            tracing::warn!(
+                room_id,
+                owner = old.owner,
+                new_user = owner,
+                "portal room is shared with another user (split_portals off?); not bridging it for the new user"
+            );
+            return Ok(());
+        }
+    }
     let info = match classify(&state, puppet) {
         Ok(i) => i,
         Err(reason) => {
@@ -127,6 +160,26 @@ pub async fn auto_create(
         network_label(info.network)
     );
     let chat_id = st.bc.send(None, json!({"title": title})).await?;
+    if let Some(old) = &existing {
+        // the old chat stays in Bens Chat but gets nothing new from now on;
+        // its message ids are dropped so the initial copy and edits only
+        // look at the new chat
+        st.db.delete_chat(old.chat_id).await?;
+        tracing::info!(
+            room_id,
+            old_chat = %old.chat_id,
+            old_owner = old.owner,
+            new_owner = owner,
+            "portal room changed owner; moving it to a new chat"
+        );
+        let note = format!(
+            "This chat is no longer connected to {}: the account was linked again by {owner}.",
+            network_label(info.network)
+        );
+        if let Err(e) = st.bc.send(Some(old.chat_id), json!({"text": note})).await {
+            tracing::warn!(chat = %old.chat_id, "posting disconnect note: {e}");
+        }
+    }
     let chat = Chat {
         chat_id,
         room_id: room_id.to_owned(),
@@ -408,6 +461,15 @@ mod tests {
                "content": {"msgtype": "m.text", "body": format!("* {body}"),
                  "m.new_content": {"msgtype": "m.text", "body": body},
                  "m.relates_to": {"rel_type": "m.replace", "event_id": target}}})
+    }
+
+    #[test]
+    fn memberships() {
+        let st = state(vec![
+            json!({"type": "m.room.member", "state_key": "@bc_old:s", "content": {"membership": "leave"}}),
+        ]);
+        assert_eq!(membership(&st, "@bc_old:s"), Some("leave"));
+        assert_eq!(membership(&st, "@bc_new:s"), None);
     }
 
     #[test]

@@ -116,13 +116,17 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bens-chat-shared"
-version = "0.2.3"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "974fc6f6d5d1d8e480e97b3deeafae26eda335a3d2c35a116b6f48b88db76f6e"
 dependencies = [
  "chrono",
+ "futures-util",
  "reqwest 0.13.5",
  "rust_socketio",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -1305,9 +1309,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a6a8672db895d567b3c0b8a4c0d3e98113ebb32badf6ce66004e743e5ee1e1e"
 dependencies = [
  "adler32",
+ "async-stream",
  "backoff",
  "base64 0.21.7",
  "bytes",
+ "futures-util",
  "log",
  "native-tls",
  "rand 0.8.8",
@@ -1315,6 +1321,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "tokio",
  "url",
 ]
 

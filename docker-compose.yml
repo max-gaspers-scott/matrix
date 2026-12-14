@@ -13,6 +13,10 @@ services:
     <<: *common
     image: ghcr.io/matrix-construct/tuwunel:latest
     command: ["-c", "/etc/tuwunel.toml"]
+    # also read by the image's built-in healthcheck (`tuwunel --health-check`)
+    environment:
+      TUWUNEL_CONFIG: /etc/tuwunel.toml
+    mem_limit: 512m
     # Thread pools size themselves from the visible CPU count; cap it so a
     # many-core host doesn't inflate RAM (a 1-2 vCPU VPS gets this anyway).
     cpus: 2
@@ -28,6 +32,8 @@ services:
     <<: *common
     image: dock.mau.dev/mautrix/whatsapp:latest
     volumes: ["./config/whatsapp:/data"]
+    # first-link history sync spikes; ~15-30 MB per login when idle
+    mem_limit: 512m
     depends_on: [tuwunel]
     networks: [matrix]
 
@@ -35,35 +41,33 @@ services:
     <<: *common
     image: dock.mau.dev/mautrix/gmessages:latest
     volumes: ["./config/gmessages:/data"]
+    mem_limit: 256m
     depends_on: [tuwunel]
     networks: [matrix]
 
-  # Our Rust appservice. Admin commands:
-  #   docker compose exec bridge /bc-bridge help
+  # Our Rust appservice, prebuilt on Docker Hub (scripts/release-bridge.sh);
+  # the server only pulls it. Local dev builds it (docker-compose.local.yml).
+  # Admin commands:  docker compose exec bridge /bc-bridge help
   bridge:
     <<: *common
-    build:
-      context: ./bridge
-      additional_contexts:
-        shared: /home/mgs/bens_chat/shared
-    image: bc-bridge:latest
+    image: ${BRIDGE_IMAGE:-maxthemerman/bc-bridge:0.1.0}
     user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
     env_file: .env
     environment:
       HOMESERVER_URL: http://tuwunel:8008
       LISTEN_ADDR: 0.0.0.0:29400
       DATABASE_URL: sqlite:///data/bridge.db
-      BENS_CHAT_URL: http://app:8081
+      # Bens Chat is reached like any other client: through its public
+      # address (Cloudflare). Local dev overrides this in
+      # docker-compose.local.yml (see .env: COMPOSE_FILE).
+      BENS_CHAT_URL: ${BENS_CHAT_URL:-https://bens-chat.team-stingray.com}
       WHATSAPP_PROVISION_URL: http://whatsapp:29318
       GMESSAGES_PROVISION_URL: http://gmessages:29336
       RUST_LOG: ${RUST_LOG:-bc_bridge=info}
     volumes: ["./data/bridge:/data"]
+    mem_limit: 128m
     depends_on: [tuwunel]
-    networks: [matrix, benschat]
+    networks: [matrix]
 
 networks:
   matrix: {}
-  # The Bens Chat backend's compose network (service `app`, port 8081).
-  benschat:
-    external: true
-    name: bens_chat_default

@@ -52,6 +52,13 @@ impl Config {
         // back to production; make sure it talks to the same server we do.
         // SAFETY: runs once at startup, before any other thread exists.
         unsafe { std::env::set_var("BENS_CHAT_URL", &bc_url) };
+        // The bridge's own Bens Chat account. No defaults: it must be a real,
+        // dedicated account (set in .env, which is not tracked by git).
+        let bc_user = var("BENS_CHAT_USER", None)?;
+        let bc_password = var("BENS_CHAT_PASSWORD", None)?;
+        // The shared crate's Bot socket logs in with BOT_PASSWORD.
+        // SAFETY: as above.
+        unsafe { std::env::set_var("BOT_PASSWORD", &bc_password) };
         Ok(Self {
             homeserver: var("HOMESERVER_URL", Some("http://localhost:8008"))?,
             server_name: var("SERVER_NAME", Some("bridge.local"))?,
@@ -63,8 +70,8 @@ impl Config {
             database_url: var("DATABASE_URL", Some("sqlite://data/bridge/bridge.db"))?,
             bc_url,
             // the shared crate's Bot socket joins chats as this user
-            bc_user: var("BENS_CHAT_USER", Some("t0"))?,
-            bc_password: var("BENS_CHAT_PASSWORD", Some("aaa"))?,
+            bc_user,
+            bc_password,
             puppet_prefix: var("PUPPET_PREFIX", Some("bc_"))?,
             whatsapp_provision: var("WHATSAPP_PROVISION_URL", Some("http://localhost:29318"))?,
             gmessages_provision: var("GMESSAGES_PROVISION_URL", Some("http://localhost:29336"))?,

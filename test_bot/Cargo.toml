@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bens-chat-shared = { path = "/home/mgs/bens_chat/shared" }
+bens-chat-shared = "0.2.4"
