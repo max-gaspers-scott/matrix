@@ -330,6 +330,12 @@ Goal: when a WhatsApp message is edited (a person fixing a typo, or Meta AI stre
 
 **Later (not now):** Bens Chat → WhatsApp edits (the shared crate's `Bot` would need to forward `update_message`; the bridge sends `m.replace` as the puppet), and deletes (same pattern: `DELETE /messages/:id` + `message_deleted` ↔ `m.room.redaction`).
 
+#### Sender names: phone number → contact name (2026-12-13)
+mautrix names a ghost after its phone number (`+1415… (WA)`) until WhatsApp sends a name: address-book contacts arrive by app state sync *after* the history sync, push names with the sender's first message, and mautrix renames the ghost in a goroutine (`handlewhatsapp.go`: `events.Contact`/`events.PushName` → `syncGhost`). The bridge used to cache the first name forever, so the initial copy and early messages kept the number. `src/names.rs` now:
+- updates the name cache from ghosts' `m.room.member` displayname events, and re-fetches a cached name that is still a phone number;
+- when a ghost goes from a phone number to a real name, edits the Bens Chat messages already posted under the number (newest 500 of that sender, via `messages.sender`/`prefix`; pending coalesced edits are fixed in place) — migration `0004` indexes `messages.sender`.
+- Limit: someone with no saved contact and no push name has no name on WhatsApp either; they stay a number. Untested live (stack was down): relink, then check that `phone number → contact name` log lines appear and numbers in the copied chats turn into names.
+
 #### Other rich features
 - Replies: Bens Chat `parent_id` ≠ chat root ↔ WhatsApp quoted reply (`m.relates_to.m.in_reply_to`).
 - Images: Bens Chat uses MinIO URLs (`/minio-fetch`, `/minio-post`) ↔ Matrix media repo.

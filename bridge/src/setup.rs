@@ -369,9 +369,15 @@ mod tests {
         assert!(normalize_phone("+1234567890123456").is_err());
         // US number without the 1: reads as Switzerland with a leading 0
         let e = normalize_phone("4107397474").unwrap_err();
-        assert!(e.contains("Switzerland") && e.contains("country code"), "{e}");
+        assert!(
+            e.contains("Switzerland") && e.contains("country code"),
+            "{e}"
+        );
         assert!(normalize_phone("+800 1234 5678").is_err()); // unknown code
-        assert_eq!(normalize_phone("+39 06 1234 5678").as_deref(), Ok("+390612345678"));
+        assert_eq!(
+            normalize_phone("+39 06 1234 5678").as_deref(),
+            Ok("+390612345678")
+        );
         assert_eq!(describe_phone("+14107397474"), "+1 4107397474 (US/Canada)");
     }
 }

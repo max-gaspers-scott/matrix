@@ -216,7 +216,10 @@ mod tests {
     fn splits() {
         assert_eq!(split("14107397474"), Some(("1", "US/Canada", "4107397474")));
         assert_eq!(split("4107397474"), Some(("41", "Switzerland", "07397474")));
-        assert_eq!(split("4915112345678"), Some(("49", "Germany", "15112345678")));
+        assert_eq!(
+            split("4915112345678"),
+            Some(("49", "Germany", "15112345678"))
+        );
         assert_eq!(split("97312345678"), Some(("973", "Bahrain", "12345678")));
         assert_eq!(split("8001234567"), None);
         assert!(suspicious("41", "07397474"));

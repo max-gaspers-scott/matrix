@@ -20,6 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::State;
 use crate::db::now_ms;
 use crate::edits::{self, Pending};
+use crate::names::{self, sender_name};
 use crate::portal;
 
 #[derive(Clone)]
@@ -189,7 +190,10 @@ async fn handle(
     pending: &mut Pending,
 ) -> Result<(), crate::Error> {
     match ev["type"].as_str() {
-        Some("m.room.member") => on_member(st, ev).await,
+        Some("m.room.member") => {
+            on_member(st, ev).await?;
+            names::on_member(st, ev, names, pending).await
+        }
         Some("m.room.message") => on_message(st, ev, names, pending).await,
         _ => Ok(()),
     }
@@ -253,29 +257,6 @@ pub(crate) fn body_text(content: &Value) -> Option<String> {
         _ => body.to_owned(),
     };
     Some(text)
-}
-
-pub(crate) async fn sender_name(
-    st: &State,
-    user_id: &str,
-    names: &mut HashMap<String, String>,
-) -> String {
-    if let Some(n) = names.get(user_id) {
-        return n.clone();
-    }
-    let n = st.mx.displayname(user_id).await.unwrap_or_else(|| {
-        user_id
-            .trim_start_matches('@')
-            .split(':')
-            .next()
-            .unwrap_or(user_id)
-            .to_owned()
-    });
-    if names.len() > 10_000 {
-        names.clear();
-    }
-    names.insert(user_id.to_owned(), n.clone());
-    n
 }
 
 async fn on_message(

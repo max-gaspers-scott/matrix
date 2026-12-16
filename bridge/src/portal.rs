@@ -28,7 +28,8 @@ use crate::State;
 use crate::config::network_label;
 use crate::db::{Chat, now_ms};
 use crate::edits::edit_of;
-use crate::incoming::{body_text, sender_name};
+use crate::incoming::body_text;
+use crate::names::sender_name;
 
 /// Messages from before the chat existed that are copied into it.
 pub const INITIAL_COPY: usize = 3;
