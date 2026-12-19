@@ -1,0 +1,19 @@
+# Production server, when Bens Chat runs on the same machine: reach its
+# backend directly over its Docker network instead of out through Cloudflare
+# and back in through the tunnel (Cloudflare was dropping the bridge's socket).
+# Enable it with this line in the server's .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.server.yml
+# Find the network name with:
+#   docker inspect bens_chat2_app --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+# and set BENS_CHAT_NETWORK in .env if it isn't bens_chat_default.
+# Remove both lines again if the bridge stack moves to its own VM.
+services:
+  bridge:
+    environment:
+      BENS_CHAT_URL: http://bens_chat2_app:8081
+    networks: [matrix, benschat]
+
+networks:
+  benschat:
+    external: true
+    name: ${BENS_CHAT_NETWORK:-bens_chat_default}

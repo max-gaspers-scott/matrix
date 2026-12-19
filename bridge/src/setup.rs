@@ -216,7 +216,7 @@ async fn start_link(
         .await;
     }
     let logins = match prov(st, &user).await {
-        Ok(p) => p.logins().await,
+        Ok(p) => clear_dead_logins(&p, &user).await,
         Err(e) => Err(e),
     };
     match logins {
@@ -271,6 +271,27 @@ async fn start_link(
         *slot = Some(task.abort_handle());
     }
     Ok(())
+}
+
+/// A login WhatsApp has ended (device removed from the phone, or the phone
+/// was offline too long). mautrix keeps listing it, but it can't come back.
+fn is_dead(state: &str) -> bool {
+    matches!(state, "BAD_CREDENTIALS" | "LOGGED_OUT")
+}
+
+/// Log out dead logins so relinking isn't refused as "already connected";
+/// returns the logins still alive.
+async fn clear_dead_logins(
+    p: &Provision,
+    user: &str,
+) -> Result<Vec<crate::provision::Login>, crate::Error> {
+    let (dead, live): (Vec<_>, Vec<_>) =
+        p.logins().await?.into_iter().partition(|l| is_dead(&l.state));
+    for l in &dead {
+        p.logout(&l.id).await?;
+        tracing::info!(user, login = l.id, state = l.state, "cleared dead whatsapp login");
+    }
+    Ok(live)
 }
 
 /// Drive mautrix's `phone` login: number → pairing code → wait for the phone.
