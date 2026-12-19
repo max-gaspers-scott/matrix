@@ -304,6 +304,42 @@ impl Db {
         }))
     }
 
+    /// The newest `limit` messages bridged from Matrix `sender` that have a
+    /// prefix: (message id, chat id, prefix).
+    pub async fn prefixes_of_sender(
+        &self,
+        sender: &str,
+        limit: i64,
+    ) -> sqlx::Result<Vec<(Uuid, Uuid, String)>> {
+        let rows = sqlx::query(
+            "SELECT bc_message_id, chat_id, prefix FROM messages
+             WHERE sender = ? AND prefix IS NOT NULL ORDER BY rowid DESC LIMIT ?",
+        )
+        .bind(sender)
+        .bind(limit)
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                Some((
+                    Uuid::parse_str(r.get::<&str, _>("bc_message_id")).ok()?,
+                    Uuid::parse_str(r.get::<&str, _>("chat_id")).ok()?,
+                    r.get("prefix"),
+                ))
+            })
+            .collect())
+    }
+
+    pub async fn set_prefix(&self, message_id: Uuid, prefix: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE messages SET prefix = ? WHERE bc_message_id = ?")
+            .bind(prefix)
+            .bind(message_id.to_string())
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     pub async fn chat_of_message(&self, message_id: Uuid) -> sqlx::Result<Option<Uuid>> {
         let r: Option<String> =
             sqlx::query_scalar("SELECT chat_id FROM messages WHERE bc_message_id = ?")

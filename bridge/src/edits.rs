@@ -65,6 +65,11 @@ impl Pending {
         }
     }
 
+    /// The pending text of `message_id`, if an edit of it is waiting.
+    pub fn text_mut(&mut self, message_id: Uuid) -> Option<&mut String> {
+        self.0.get_mut(&message_id).map(|e| &mut e.text)
+    }
+
     /// When the next edit is due, if any are pending.
     pub fn next_due(&self) -> Option<Instant> {
         self.0.values().map(Entry::due).min()

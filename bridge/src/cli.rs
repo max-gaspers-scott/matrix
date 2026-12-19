@@ -17,7 +17,8 @@ pub const USAGE: &str = "\
 usage: bc-bridge [command]
 
   (no command) | run                        run the bridge service
-  link <whatsapp|gmessages> <user> [flow]   link a Bens Chat user's account (prints QR / prompts)
+  link <whatsapp|gmessages> <user> [flow]   link a Bens Chat user's account (prints QR / prompts);
+                                             `link gmessages <user> qr` pairs by QR instead of cookies
   rooms <user>                              list portal rooms the user's puppet is in
   create-chat <room_id> <user> <network>    create a Bens Chat chat for a portal room and map it
   map <chat_id> <room_id> <user> <network>  map an existing Bens Chat chat to a portal room
@@ -28,6 +29,13 @@ The running bridge creates a chat for every new portal room by itself
 (plus a copy of its last 3 messages); create-chat/map are for manual fixes.";
 
 pub type Error = crate::Error;
+
+/// Flows a bridge still accepts but no longer lists in `/login/flows`.
+/// mautrix-gmessages hides its QR pairing (it only lists the `google` cookie
+/// flow), but `login/start/qr` still works (checked against v26.11).
+fn hidden_flow(network: &str, flow: &str) -> bool {
+    matches!((network, flow), ("gmessages", "qr"))
+}
 
 fn check_network(n: &str) -> Result<(), Error> {
     match n {
@@ -184,7 +192,7 @@ pub async fn link(st: &State, network: &str, user: &str, flow: Option<&str>) -> 
     let prov = Provision::new(st, network, &puppet)?;
     let flow_ids = prov.flows().await?;
     let flow = match flow {
-        Some(f) if flow_ids.iter().any(|x| x == f) => f.to_owned(),
+        Some(f) if flow_ids.iter().any(|x| x == f) || hidden_flow(network, f) => f.to_owned(),
         Some(f) => return Err(format!("flow {f:?} not offered; available: {flow_ids:?}").into()),
         None => flow_ids
             .first()

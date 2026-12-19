@@ -7,6 +7,7 @@ mod db;
 mod edits;
 mod incoming;
 mod matrix;
+mod names;
 mod outgoing;
 mod phone;
 mod portal;
