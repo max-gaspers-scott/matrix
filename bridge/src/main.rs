@@ -14,7 +14,6 @@ mod portal;
 mod provision;
 mod setup;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,9 +26,9 @@ pub struct State {
     pub db: db::Db,
     pub mx: matrix::Matrix,
     pub bc: benschat::BensChat,
-    /// Bens Chat users with a WhatsApp login in progress (`setup`), with
-    /// the handle to cancel it (None while it is still being started).
-    pub linking: Mutex<HashMap<String, Option<tokio::task::AbortHandle>>>,
+    /// Bens Chat users with a WhatsApp or Google Messages login in progress
+    /// (`setup`), including the handle to cancel it.
+    pub linking: Mutex<std::collections::HashMap<String, setup::ActiveLink>>,
 }
 
 async fn state() -> Result<Arc<State>, Error> {
@@ -43,7 +42,7 @@ async fn state() -> Result<Arc<State>, Error> {
         bc: benschat::BensChat::new(&cfg, http),
         db,
         cfg,
-        linking: Mutex::new(HashMap::new()),
+        linking: Mutex::new(std::collections::HashMap::new()),
     }))
 }
 

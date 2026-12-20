@@ -141,6 +141,58 @@ impl BensChat {
         }
     }
 
+    /// Upload a small image (e.g. a QR SVG) and return its object key. The
+    /// message content then uses {"url": key}, which the apps render as an
+    /// image. Uses the backend's presigned-upload endpoints like the web client.
+    pub async fn upload_image(
+        &self,
+        chat_id: Uuid,
+        file_extension: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, Error> {
+        let url = format!("{}/minio-post", self.base);
+        let ext = file_extension.to_owned();
+        let v: Value = self
+            .with_token(|token| {
+                let req = self
+                    .http
+                    .get(&url)
+                    .query(&[
+                        ("chat_id", chat_id.to_string()),
+                        ("file_extension", ext.clone()),
+                    ])
+                    .bearer_auth(token);
+                async move { Ok(req.send().await?.error_for_status()?.json().await?) }
+            })
+            .await?;
+        if v["status"].as_str() != Some("success") {
+            return Err(format!(
+                "minio-post: {}",
+                v["error"].as_str().unwrap_or("unexpected response")
+            )
+            .into());
+        }
+        let upload_url = v["upload_url"]
+            .as_str()
+            .ok_or("minio-post: missing upload_url")?;
+        let object_key = v["object_key"]
+            .as_str()
+            .ok_or("minio-post: missing object_key")?
+            .to_owned();
+        let res = self
+            .http
+            .put(upload_url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(format!("image upload failed: {}", res.status()).into());
+        }
+        Ok(object_key)
+    }
+
     /// Add `user_name` to the chat (the bridge account must be a participant).
     /// Already being a participant counts as success.
     pub async fn add_participant(&self, chat_id: Uuid, user_name: &str) -> Result<(), Error> {
