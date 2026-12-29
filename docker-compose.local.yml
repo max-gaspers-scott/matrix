@@ -5,8 +5,12 @@
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml
 services:
   bridge:
-    # build from source instead of pulling the release image
-    build: ./bridge
+    # build from source instead of pulling the release image; the context is
+    # the repo root so the image also gets the setup website (setup_ui/).
+    # Port 127.0.0.1:29401 (setup site) comes from docker-compose.yml.
+    build:
+      context: .
+      dockerfile: bridge/Dockerfile
     image: bc-bridge:dev
     environment:
       BENS_CHAT_URL: http://app:8081

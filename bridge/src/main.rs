@@ -13,6 +13,7 @@ mod phone;
 mod portal;
 mod provision;
 mod setup;
+mod web;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,8 +28,8 @@ pub struct State {
     pub mx: matrix::Matrix,
     pub bc: benschat::BensChat,
     /// Bens Chat users with a WhatsApp or Google Messages login in progress
-    /// (`setup`), including the handle to cancel it.
-    pub linking: Mutex<std::collections::HashMap<String, setup::ActiveLink>>,
+    /// (`setup`), including the handle to cancel it, and how recent ones ended.
+    pub linking: Mutex<setup::Links>,
 }
 
 async fn state() -> Result<Arc<State>, Error> {
@@ -42,7 +43,7 @@ async fn state() -> Result<Arc<State>, Error> {
         bc: benschat::BensChat::new(&cfg, http),
         db,
         cfg,
-        linking: Mutex::new(std::collections::HashMap::new()),
+        linking: Mutex::new(setup::Links::default()),
     }))
 }
 
@@ -116,6 +117,22 @@ async fn run(st: Arc<State>) -> Result<(), Error> {
     // Path B: appservice transactions → queue → worker
     let (tx_b, rx_b) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(incoming::run(rx_b, st.clone()));
+
+    // The setup website on its own port: only this one is exposed (through
+    // the tunnel); the appservice port stays reachable by tuwunel only.
+    if let Some(addr) = st.cfg.setup_listen {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(listen = %addr, ui_dir = st.cfg.setup_ui_dir, "setup site running");
+        let app =
+            web::router(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        // No graceful shutdown of its own: it ends with the process, after
+        // the appservice listener below has drained.
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("setup site server stopped: {e}");
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(st.cfg.listen).await?;
     tracing::info!(

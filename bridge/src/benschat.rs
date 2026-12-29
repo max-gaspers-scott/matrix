@@ -60,6 +60,35 @@ impl BensChat {
         }
     }
 
+    /// Check another user's Bens Chat login (for the setup website). Ok(None):
+    /// wrong username or password. Ok(Some(name)): the account's name as Bens
+    /// Chat spells it. The password is only forwarded, never kept or logged.
+    pub async fn check_login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<String>, Error> {
+        let env: Envelope = self
+            .http
+            .post(format!("{}/auth/login", self.base))
+            .json(&json!({"username": username, "password": password}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        match (env.status.as_str(), env.payload) {
+            ("success", Some(p)) => Ok(Some(p["username"].as_str().unwrap_or(username).to_owned())),
+            // Bens Chat answers "Invalid username or password" (or a DB
+            // error) with status "error"; treat any refusal as a wrong login.
+            _ => {
+                if let Some(e) = env.error.filter(|e| e != "Invalid username or password") {
+                    tracing::warn!("bens chat login check: {e}");
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn token(&self, refresh: bool) -> Result<String, Error> {
         let mut t = self.token.lock().await;
         if refresh || t.is_none() {

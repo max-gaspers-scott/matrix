@@ -10,12 +10,19 @@
 //! Only messages in chats that are *not* bridged are looked at. A user has at
 //! most one login in progress at a time; replies in between prompts are handed
 //! to that login task, which discards stale chatter before asking anything.
+//!
+//! The login engine (`drive_link`) doesn't post anything itself: it emits
+//! `LinkEvent`s to the job's `Sink`. The chat sink posts them to Bens Chat
+//! (the flow above); the web sink (`web`, the setup website) only keeps the
+//! latest state, which every login records in `Links` either way, so the
+//! site can also pick up a login started in the chat.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bens_chat_shared::Message;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
@@ -38,6 +45,184 @@ pub struct ActiveLink {
     id: Uuid,
     tx: UnboundedSender<String>,
     abort: Option<tokio::task::AbortHandle>,
+    /// Latest step, for the setup website.
+    state: LinkState,
+}
+
+/// Where a login is, as the setup website shows it (`GET /api/link/state`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkState {
+    /// Started; no code yet (or waiting on something the site doesn't show).
+    Waiting,
+    /// Pairing code to type on the phone. `phone` is `+digits`,
+    /// `phone_label` as `describe_phone` (`+1 4107397474 (US/Canada)`).
+    Code {
+        code: String,
+        phone: String,
+        phone_label: String,
+    },
+    Done {
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// What the login engine has to tell the user. `text` is the chat wording.
+#[derive(Debug)]
+pub(crate) enum LinkEvent {
+    /// A question, hint or instructions (only the chat can answer questions).
+    Prompt(String),
+    Code {
+        code: String,
+        phone: Option<String>,
+        text: String,
+    },
+    Qr {
+        data: String,
+        text: String,
+    },
+    Done(String),
+    /// `message` is the short form for the website (no chat commands).
+    Failed {
+        text: String,
+        message: String,
+    },
+}
+
+impl LinkEvent {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Failed { .. })
+    }
+}
+
+/// The state after `ev`. Prompts and QR codes don't change what the site
+/// shows (WhatsApp's phone flow has neither; QR on the site is for later).
+fn next_state(cur: &LinkState, ev: &LinkEvent) -> LinkState {
+    match ev {
+        LinkEvent::Prompt(_) | LinkEvent::Qr { .. } => cur.clone(),
+        LinkEvent::Code { code, phone, .. } => {
+            let phone = phone.clone().unwrap_or_default();
+            LinkState::Code {
+                code: code.clone(),
+                phone_label: describe_phone(&phone),
+                phone,
+            }
+        }
+        LinkEvent::Done(text) => LinkState::Done {
+            message: text.clone(),
+        },
+        LinkEvent::Failed { message, .. } => LinkState::Failed {
+            message: message.clone(),
+        },
+    }
+}
+
+/// Where a login's events go.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Sink {
+    /// Post them in this Bens Chat chat (the `msg_bot` setup chat).
+    Chat(Uuid),
+    /// Only record them; the setup website polls `Links::view`.
+    Web,
+}
+
+/// How long the site can still read how a finished login ended.
+const FINISHED_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct Finished {
+    at: Instant,
+    network: &'static str,
+    state: LinkState,
+}
+
+/// Logins in progress per Bens Chat user, plus how recent ones ended (the
+/// task and its `ActiveLink` are gone by the time the page polls again).
+#[derive(Default)]
+pub struct Links {
+    active: HashMap<String, ActiveLink>,
+    finished: HashMap<String, Finished>,
+}
+
+impl Links {
+    pub fn active_network(&self, user: &str) -> Option<&'static str> {
+        self.active.get(user).map(|s| s.network)
+    }
+
+    /// Err: the network of the login already running for `user`.
+    fn install(
+        &mut self,
+        user: &str,
+        network: &'static str,
+        tx: UnboundedSender<String>,
+    ) -> Result<Uuid, &'static str> {
+        if let Some(session) = self.active.get(user) {
+            return Err(session.network);
+        }
+        self.finished.remove(user);
+        let id = Uuid::new_v4();
+        self.active.insert(
+            user.to_owned(),
+            ActiveLink {
+                network,
+                id,
+                tx,
+                abort: None,
+                state: LinkState::Waiting,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Apply `ev` from login `id`; a terminal event ends the login. Events
+    /// from a login that was cancelled or replaced are ignored.
+    fn record(&mut self, user: &str, id: Uuid, ev: &LinkEvent, now: Instant) {
+        let Some(session) = self.active.get_mut(user).filter(|s| s.id == id) else {
+            return;
+        };
+        let next = next_state(&session.state, ev);
+        if !ev.is_terminal() {
+            session.state = next;
+            return;
+        }
+        let network = session.network;
+        self.active.remove(user);
+        self.finished
+            .retain(|_, f| now.duration_since(f.at) < FINISHED_TTL);
+        self.finished.insert(
+            user.to_owned(),
+            Finished {
+                at: now,
+                network,
+                state: next,
+            },
+        );
+    }
+
+    /// Remove `user`'s login if it matches `network` (None = any).
+    fn take(&mut self, user: &str, network: Option<&'static str>) -> Option<ActiveLink> {
+        match self.active.get(user) {
+            Some(s) if network.is_none_or(|want| want == s.network) => self.active.remove(user),
+            _ => None,
+        }
+    }
+
+    /// The running login's state, else how the last one ended (if recent).
+    pub fn view(&self, user: &str, now: Instant) -> Option<(&'static str, LinkState)> {
+        if let Some(s) = self.active.get(user) {
+            return Some((s.network, s.state.clone()));
+        }
+        self.finished
+            .get(user)
+            .filter(|f| now.duration_since(f.at) < FINISHED_TTL)
+            .map(|f| (f.network, f.state.clone()))
+    }
+
+    fn forget(&mut self, user: &str) {
+        self.finished.remove(user);
+    }
 }
 
 const HELP: &str = "I can connect your WhatsApp and Google Messages to Bens Chat.\n\
@@ -163,6 +348,7 @@ pub async fn handle(st: &Arc<State>, msg: &Message) -> Result<bool, crate::Error
         .linking
         .lock()
         .unwrap()
+        .active
         .get(&user)
         .map(|session| session.tx.clone());
     if let Some(tx) = tx {
@@ -203,51 +389,36 @@ async fn reply(st: &State, parent: Uuid, text: &str) -> Result<(), crate::Error>
     Ok(())
 }
 
-async fn prov_for(st: &State, user: &str, network: &str) -> Result<Provision, crate::Error> {
+/// The user's puppet is created and mapped here (`ensure_puppet`), before
+/// any login, so `portal.rs` recognises the invites that follow a link.
+pub(crate) async fn prov_for(
+    st: &State,
+    user: &str,
+    network: &str,
+) -> Result<Provision, crate::Error> {
     let puppet = ensure_puppet(st, user).await?;
     Provision::new(st, network, &puppet)
 }
 
-/// Whether `user` already has a login in progress; if so describes it.
-fn active_notice(st: &State, user: &str) -> Option<String> {
-    let linking = st.linking.lock().unwrap();
-    linking.get(user).map(|session| {
-        format!(
-            "You're already connecting {} — follow the instructions I sent, or send “cancel” first.",
-            network_label(session.network)
-        )
-    })
+fn busy_notice(network: &str) -> String {
+    format!(
+        "You're already connecting {} — follow the instructions I sent, or send “cancel” first.",
+        network_label(network)
+    )
 }
 
-fn install_session(
-    st: &State,
-    user: &str,
-    network: &'static str,
-    tx: UnboundedSender<String>,
-) -> Result<Uuid, String> {
-    let mut linking = st.linking.lock().unwrap();
-    if linking.contains_key(user) {
-        return Err(format!(
-            "You're already connecting {} — follow the instructions I sent, or send “cancel” first.",
-            network_label(linking[user].network)
-        ));
-    }
-    let id = Uuid::new_v4();
-    linking.insert(
-        user.to_owned(),
-        ActiveLink {
-            network,
-            id,
-            tx,
-            abort: None,
-        },
-    );
-    Ok(id)
+/// Whether `user` already has a login in progress; if so describes it.
+fn active_notice(st: &State, user: &str) -> Option<String> {
+    st.linking
+        .lock()
+        .unwrap()
+        .active_network(user)
+        .map(busy_notice)
 }
 
 fn attach_task(st: &State, user: &str, id: Uuid, handle: &tokio::task::JoinHandle<()>) {
     let mut linking = st.linking.lock().unwrap();
-    if let Some(session) = linking.get_mut(user)
+    if let Some(session) = linking.active.get_mut(user)
         && session.id == id
     {
         session.abort = Some(handle.abort_handle());
@@ -257,10 +428,71 @@ fn attach_task(st: &State, user: &str, id: Uuid, handle: &tokio::task::JoinHandl
     }
 }
 
-fn finish_session(st: &State, user: &str, id: Uuid) {
-    let mut linking = st.linking.lock().unwrap();
-    if linking.get(user).is_some_and(|session| session.id == id) {
-        linking.remove(user);
+/// Start a login task for `user`. Err: the network of a login that is
+/// already running for them (nothing was started).
+pub(crate) fn start_link(
+    st: &Arc<State>,
+    user: &str,
+    network: &'static str,
+    flow: Option<String>,
+    seed_phone: Option<String>,
+    sink: Sink,
+) -> Result<(), &'static str> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let id = st.linking.lock().unwrap().install(user, network, tx)?;
+    let job = Job {
+        user: user.to_owned(),
+        network,
+        flow,
+        seed_phone,
+        sink,
+        id,
+    };
+    tracing::info!(user, network, ?sink, "link started");
+    let task_st = st.clone();
+    let handle = tokio::spawn(async move {
+        run_link(task_st, job, rx).await;
+    });
+    attach_task(st, user, id, &handle);
+    Ok(())
+}
+
+/// Record `ev` for the job's login and deliver it to the job's sink.
+async fn emit(st: &State, job: &Job, ev: LinkEvent) -> Result<(), crate::Error> {
+    st.linking
+        .lock()
+        .unwrap()
+        .record(&job.user, job.id, &ev, Instant::now());
+    match job.sink {
+        Sink::Web => Ok(()),
+        Sink::Chat(parent) => post_event(st, parent, ev).await,
+    }
+}
+
+/// The chat sink: what the setup chat has always shown.
+async fn post_event(st: &State, parent: Uuid, ev: LinkEvent) -> Result<(), crate::Error> {
+    match ev {
+        LinkEvent::Prompt(text)
+        | LinkEvent::Code { text, .. }
+        | LinkEvent::Done(text)
+        | LinkEvent::Failed { text, .. } => reply(st, parent, &text).await,
+        LinkEvent::Qr { data, mut text } => {
+            if data.is_empty() {
+                return reply(st, parent, &text).await;
+            }
+            match send_qr(st, parent, &data).await {
+                Ok(()) => reply(st, parent, &text).await,
+                Err(e) => {
+                    tracing::warn!("couldn't upload QR image: {e}");
+                    text.push_str(
+                        "\n\n(As an image it couldn't be posted, so here it is as text:)",
+                    );
+                    text.push('\n');
+                    text.push_str(&qr_unicode(&data));
+                    reply(st, parent, &text).await
+                }
+            }
+        }
     }
 }
 
@@ -328,51 +560,45 @@ async fn connect(
         return Ok(notice);
     }
 
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let id = match install_session(st, user, network, tx) {
-        Ok(id) => id,
-        Err(notice) => return Ok(notice),
-    };
-    let job = Job {
-        user: user.to_owned(),
-        network,
-        flow,
-        seed_phone,
-        parent,
-        id,
-    };
-    let task_st = st.clone();
-    let handle = tokio::spawn(async move {
-        run_link(task_st, job, rx).await;
-    });
-    attach_task(st, user, id, &handle);
-    Ok(String::new())
+    match start_link(st, user, network, flow, seed_phone, Sink::Chat(parent)) {
+        Ok(()) => Ok(String::new()),
+        Err(running) => Ok(busy_notice(running)),
+    }
 }
 
 async fn run_link(st: Arc<State>, job: Job, rx: UnboundedReceiver<String>) {
     let result = tokio::time::timeout(LINK_TIMEOUT, drive_link(&st, &job, rx)).await;
-    let text = match result {
-        Ok(Ok(text)) => text,
-        Ok(Err(LinkError::Message(text))) => text,
+    let label = network_label(job.network);
+    let ev = match result {
+        Ok(Ok(text)) => LinkEvent::Done(text),
+        Ok(Err(LinkError::Message(text))) => LinkEvent::Failed {
+            message: text.clone(),
+            text,
+        },
         Ok(Err(LinkError::Internal(e))) => {
             tracing::warn!(user = %job.user, network = job.network, "link failed: {e}");
-            format!(
-                "Couldn't connect {}: {e}\nSend “connect {}” to try again.",
-                network_label(job.network),
-                job.network
-            )
+            LinkEvent::Failed {
+                text: format!(
+                    "Couldn't connect {label}: {e}\nSend “connect {}” to try again.",
+                    job.network
+                ),
+                message: format!("Couldn't connect {label}: {e}"),
+            }
         }
         Err(_) => {
             tracing::warn!(user = %job.user, network = job.network, "link timed out");
-            format!(
-                "The {} connection timed out. Send “connect {}” to get a new code.",
-                network_label(job.network),
-                job.network
-            )
+            LinkEvent::Failed {
+                text: format!(
+                    "The {label} connection timed out. Send “connect {}” to get a new code.",
+                    job.network
+                ),
+                message: format!("The {label} connection timed out."),
+            }
         }
     };
-    finish_session(&st, &job.user, job.id);
-    if let Err(e) = reply(&st, job.parent, &text).await {
+    // Recording the terminal event ends the session before the reply is
+    // posted, as before the sink split.
+    if let Err(e) = emit(&st, &job, ev).await {
         tracing::error!(user = %job.user, "setup reply failed: {e}");
     }
 }
@@ -398,7 +624,7 @@ struct Job {
     network: &'static str,
     flow: Option<String>,
     seed_phone: Option<String>,
-    parent: Uuid,
+    sink: Sink,
     id: Uuid,
 }
 
@@ -585,16 +811,26 @@ async fn collect_user_input(driving: &mut Driving<'_>, step: &Value) -> Result<V
             out.insert(field.id.clone(), Value::String(phone.clone()));
             continue;
         }
+        if matches!(driving.job.sink, Sink::Web) {
+            // Nobody can answer on the site; fail now rather than at the timeout.
+            return Err(msg(format!(
+                "{} asked for “{}”, which the setup site can't ask for yet. Use the chat with the bridge account instead.",
+                network_label(driving.job.network),
+                field.label
+            )));
+        }
         let prompt = prompt_for_field(driving.job.network, &field);
-        reply(driving.st, driving.job.parent, &prompt).await?;
+        emit(driving.st, driving.job, LinkEvent::Prompt(prompt)).await?;
         loop {
             let raw = next_answer(driving).await?;
             let value = raw.trim();
             if value.is_empty() && field.required {
-                reply(
+                emit(
                     driving.st,
-                    driving.job.parent,
-                    "That can't be empty — please send it again, or “cancel”.",
+                    driving.job,
+                    LinkEvent::Prompt(
+                        "That can't be empty — please send it again, or “cancel”.".to_owned(),
+                    ),
                 )
                 .await?;
                 continue;
@@ -606,10 +842,10 @@ async fn collect_user_input(driving: &mut Driving<'_>, step: &Value) -> Result<V
                         phone
                     }
                     Err(e) => {
-                        reply(
+                        emit(
                             driving.st,
-                            driving.job.parent,
-                            &format!("{e}\nTry again, or send “cancel”."),
+                            driving.job,
+                            LinkEvent::Prompt(format!("{e}\nTry again, or send “cancel”.")),
                         )
                         .await?;
                         continue;
@@ -645,6 +881,11 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
         return Err(msg(format!(
             "The login asked for cookies but didn't list any fields: {step}"
         )));
+    }
+    if matches!(driving.job.sink, Sink::Web) {
+        return Err(msg(
+            "This login needs cookies pasted in, which the setup site can't do yet. Use the chat with the bridge account instead.",
+        ));
     }
     drain_pending(&mut driving.rx);
     let mut values: HashMap<String, String> = HashMap::new();
@@ -685,7 +926,7 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
                 "Still needed: {names}.\nPaste the remaining cookie values as NAME=VALUE; NAME=VALUE, or send “cancel”."
             )
         };
-        reply(driving.st, driving.job.parent, &prompt).await?;
+        emit(driving.st, driving.job, LinkEvent::Prompt(prompt)).await?;
 
         let raw = next_answer(driving).await?;
         let parsed = parse_cookie_header(&raw, &fs);
@@ -703,12 +944,12 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
                 let field = missing[0];
                 values.insert(field.id.to_ascii_lowercase(), raw.trim().to_owned());
             } else {
-                reply(
+                emit(
                     driving.st,
-                    driving.job.parent,
-                    &format!(
+                    driving.job,
+                    LinkEvent::Prompt(format!(
                         "I couldn't find any of those cookies in that message. Send them as NAME=VALUE, separated by semicolons or new lines. Still needed: {names}."
-                    ),
+                    )),
                 )
                 .await?;
             }
@@ -848,24 +1089,8 @@ async fn show_display(driving: &mut Driving<'_>, step: &Value) -> Result<(), Lin
             text.push_str(
                 "On your Android phone: open Google Messages → tap your profile picture → Device pairing → Pair a device, then scan the QR code I just sent.",
             );
-            if !data.is_empty() {
-                match send_qr(driving.st, driving.job.parent, data).await {
-                    Ok(()) => {
-                        reply(driving.st, driving.job.parent, &text).await?;
-                    }
-                    Err(e) => {
-                        tracing::warn!("couldn't upload QR image: {e}");
-                        text.push_str(
-                            "\n\n(As an image it couldn't be posted, so here it is as text:)",
-                        );
-                        text.push('\n');
-                        text.push_str(&qr_unicode(data));
-                        reply(driving.st, driving.job.parent, &text).await?;
-                    }
-                }
-            } else {
-                reply(driving.st, driving.job.parent, &text).await?;
-            }
+            let data = data.to_owned();
+            emit(driving.st, driving.job, LinkEvent::Qr { data, text }).await?;
         }
         "emoji" => {
             let mut text = format!(
@@ -877,7 +1102,7 @@ async fn show_display(driving: &mut Driving<'_>, step: &Value) -> Result<(), Lin
             if let Some(i) = instructions {
                 text.push_str(&format!("\n\n{i}"));
             }
-            reply(driving.st, driving.job.parent, &text).await?;
+            emit(driving.st, driving.job, LinkEvent::Prompt(text)).await?;
         }
         "code" => {
             let text = match (driving.job.network, driving.phone.as_deref()) {
@@ -894,7 +1119,12 @@ async fn show_display(driving: &mut Driving<'_>, step: &Value) -> Result<(), Lin
                     text
                 }
             };
-            reply(driving.st, driving.job.parent, &text).await?;
+            let ev = LinkEvent::Code {
+                code: data.to_owned(),
+                phone: driving.phone.clone(),
+                text,
+            };
+            emit(driving.st, driving.job, ev).await?;
         }
         other => {
             let mut text = format!("{} login: {other}", network_label(driving.job.network));
@@ -908,7 +1138,7 @@ async fn show_display(driving: &mut Driving<'_>, step: &Value) -> Result<(), Lin
                 text.push_str(&format!("\n{img}"));
             }
             text.push_str("\nI'll wait for your phone to confirm (send “cancel” to stop).");
-            reply(driving.st, driving.job.parent, &text).await?;
+            emit(driving.st, driving.job, LinkEvent::Prompt(text)).await?;
         }
     }
     Ok(())
@@ -1001,13 +1231,7 @@ async fn status(
 }
 
 async fn status_one(st: &State, user: &str, network: &'static str) -> Result<String, crate::Error> {
-    if st
-        .linking
-        .lock()
-        .unwrap()
-        .get(user)
-        .is_some_and(|s| s.network == network)
-    {
+    if st.linking.lock().unwrap().active_network(user) == Some(network) {
         return Ok(format!(
             "Connecting {}… follow the instructions I sent (or send “cancel”).",
             network_label(network)
@@ -1043,50 +1267,61 @@ async fn disconnect(
                 .to_owned(),
         );
     };
-    if let Some(notice) = active_notice(st, user) {
-        return Ok(format!(
-            "{notice}\nOr wait for it to finish before disconnecting."
-        ));
+    Ok(match disconnect_network(st, user, network).await? {
+        Disconnected::Busy(running) => format!(
+            "{}\nOr wait for it to finish before disconnecting.",
+            busy_notice(running)
+        ),
+        Disconnected::NotConnected => format!("{} isn't connected.", network_label(network)),
+        Disconnected::Done(names) => format!(
+            "Disconnected {} ({}). Your existing chats stay, but no new messages will arrive.",
+            network_label(network),
+            names.join(", ")
+        ),
+    })
+}
+
+pub(crate) enum Disconnected {
+    /// A login (for this network) is running; nothing was done.
+    Busy(&'static str),
+    NotConnected,
+    /// Names of the logins that were logged out.
+    Done(Vec<String>),
+}
+
+pub(crate) async fn disconnect_network(
+    st: &State,
+    user: &str,
+    network: &'static str,
+) -> Result<Disconnected, crate::Error> {
+    if let Some(running) = st.linking.lock().unwrap().active_network(user) {
+        return Ok(Disconnected::Busy(running));
     }
     let p = prov_for(st, user, network).await?;
     let logins = p.logins().await?;
     if logins.is_empty() {
-        return Ok(format!("{} isn't connected.", network_label(network)));
+        return Ok(Disconnected::NotConnected);
     }
     for l in &logins {
         p.logout(&l.id).await?;
         tracing::info!(user, network, login = l.id, "logged out");
     }
-    let names: Vec<&str> = logins.iter().map(|l| l.name.as_str()).collect();
-    Ok(format!(
-        "Disconnected {} ({}). Your existing chats stay, but no new messages will arrive.",
-        network_label(network),
-        names.join(", ")
+    // An old "connected" result shouldn't show on the site any more.
+    st.linking.lock().unwrap().forget(user);
+    Ok(Disconnected::Done(
+        logins.into_iter().map(|l| l.name).collect(),
     ))
 }
 
 /// Stop a pending login. Aborting the task also drops its open request to
 /// mautrix, which cancels the pairing/QR session.
 async fn cancel(st: &State, user: &str, network: Option<&'static str>) -> String {
-    let removed = {
-        let mut linking = st.linking.lock().unwrap();
-        match linking.get(user) {
-            Some(session) if network.is_none_or(|want| want == session.network) => {
-                linking.remove(user)
-            }
-            _ => None,
-        }
-    };
-    match removed {
-        Some(session) => {
-            if let Some(handle) = session.abort {
-                handle.abort();
-            }
-            tracing::info!(user, network = session.network, "link cancelled");
+    match cancel_link(st, user, network) {
+        Some(cancelled) => {
             format!(
                 "Cancelled the {} connection. Any code or QR code I sent won't work any more; send “connect {}” to start again.",
-                network_label(session.network),
-                session.network
+                network_label(cancelled),
+                cancelled
             )
         }
         None => match network {
@@ -1099,15 +1334,30 @@ async fn cancel(st: &State, user: &str, network: Option<&'static str>) -> String
     }
 }
 
+/// Stop `user`'s login (matching `network`, None = any); returns the
+/// network of the login that was stopped.
+pub(crate) fn cancel_link(
+    st: &State,
+    user: &str,
+    network: Option<&'static str>,
+) -> Option<&'static str> {
+    let session = st.linking.lock().unwrap().take(user, network)?;
+    if let Some(handle) = session.abort {
+        handle.abort();
+    }
+    tracing::info!(user, network = session.network, "link cancelled");
+    Some(session.network)
+}
+
 /// A login the network has ended (device removed, credentials revoked).
 /// mautrix keeps listing it, but it can't come back.
-fn is_dead(state: &str) -> bool {
+pub(crate) fn is_dead(state: &str) -> bool {
     matches!(state, "BAD_CREDENTIALS" | "LOGGED_OUT")
 }
 
 /// Log out dead logins so relinking isn't refused as "already connected";
 /// returns the logins still alive.
-async fn clear_dead_logins(
+pub(crate) async fn clear_dead_logins(
     p: &Provision,
     user: &str,
     network: &str,
@@ -1130,9 +1380,100 @@ async fn clear_dead_logins(
     Ok(live)
 }
 
+/// A login for `user` already showing `code`, without a task (for tests
+/// of the website).
+#[cfg(test)]
+pub(crate) fn test_install(st: &State, user: &str, network: &'static str, code: &str, phone: &str) {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut links = st.linking.lock().unwrap();
+    let id = links.install(user, network, tx).unwrap();
+    let ev = LinkEvent::Code {
+        code: code.to_owned(),
+        phone: Some(phone.to_owned()),
+        text: String::new(),
+    };
+    links.record(user, id, &ev, Instant::now());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_sink_states() {
+        let mut links = Links::default();
+        let t0 = Instant::now();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let id = links.install("alice", "whatsapp", tx.clone()).unwrap();
+        assert_eq!(
+            links.view("alice", t0),
+            Some(("whatsapp", LinkState::Waiting))
+        );
+        assert_eq!(
+            links.install("alice", "gmessages", tx.clone()),
+            Err("whatsapp")
+        );
+
+        // prompts don't change what the site shows; a code does
+        links.record("alice", id, &LinkEvent::Prompt("hi".into()), t0);
+        assert_eq!(links.view("alice", t0).unwrap().1, LinkState::Waiting);
+        let code = LinkEvent::Code {
+            code: "ABCD-EFGH".into(),
+            phone: Some("+14107397474".into()),
+            text: "chat text".into(),
+        };
+        links.record("alice", id, &code, t0);
+        let shown = LinkState::Code {
+            code: "ABCD-EFGH".into(),
+            phone: "+14107397474".into(),
+            phone_label: "+1 4107397474 (US/Canada)".into(),
+        };
+        assert_eq!(links.view("alice", t0).unwrap().1, shown);
+        assert_eq!(
+            serde_json::to_value(&shown).unwrap(),
+            json!({"state": "code", "code": "ABCD-EFGH", "phone": "+14107397474",
+                   "phone_label": "+1 4107397474 (US/Canada)"})
+        );
+
+        // a stale task's events are ignored
+        links.record("alice", Uuid::new_v4(), &LinkEvent::Done("x".into()), t0);
+        assert_eq!(links.active_network("alice"), Some("whatsapp"));
+
+        // done ends the login but stays readable for a while
+        links.record("alice", id, &LinkEvent::Done("✅".into()), t0);
+        assert_eq!(links.active_network("alice"), None);
+        let done = Some((
+            "whatsapp",
+            LinkState::Done {
+                message: "✅".into(),
+            },
+        ));
+        assert_eq!(links.view("alice", t0 + Duration::from_secs(60)), done);
+        assert_eq!(links.view("alice", t0 + FINISHED_TTL), None);
+
+        // a new login clears the old result; failure keeps the web message
+        let id = links.install("alice", "whatsapp", tx.clone()).unwrap();
+        assert_eq!(links.view("alice", t0).unwrap().1, LinkState::Waiting);
+        let failed = LinkEvent::Failed {
+            text: "chat: send connect".into(),
+            message: "timed out".into(),
+        };
+        links.record("alice", id, &failed, t0);
+        assert_eq!(
+            links.view("alice", t0).unwrap().1,
+            LinkState::Failed {
+                message: "timed out".into()
+            }
+        );
+
+        // cancelling (take) leaves nothing to show
+        links.forget("alice");
+        let _ = links.install("alice", "whatsapp", tx).unwrap();
+        assert!(links.take("alice", Some("gmessages")).is_none());
+        assert!(links.take("alice", Some("whatsapp")).is_some());
+        assert_eq!(links.view("alice", t0), None);
+        assert_eq!(links.view("bob", t0), None);
+    }
 
     #[test]
     fn parses_commands() {

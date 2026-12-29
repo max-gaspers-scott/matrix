@@ -1,0 +1,25 @@
+[application]
+
+[web.app]
+
+# HTML title tag content
+title = "Bens Chat · Connect WhatsApp"
+
+# include `assets` in web platform
+[web.resource]
+
+# Additional CSS style files
+style = []
+
+# Additional JavaScript files
+script = []
+
+[web.resource.dev]
+
+# Javascript code file
+# serve: [dev-server] only
+script = []
+
+# `dx serve`: send /api to a locally running bridge (SETUP_LISTEN_ADDR).
+[[web.proxy]]
+backend = "http://127.0.0.1:29401/api/"

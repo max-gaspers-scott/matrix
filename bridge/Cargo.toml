@@ -17,11 +17,16 @@ reqwest = { version = "0.13", features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
-uuid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 dotenvy = "0.15"
 qrcode = { version = "0.14", default-features = false }
+# static files of the setup website (`web`)
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }
+
+[dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 lto = true
