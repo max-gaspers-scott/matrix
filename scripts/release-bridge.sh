@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build the bridge image and push it to Docker Hub, tagged with the version in
-# bridge/Cargo.toml (and :latest). The server then only pulls it.
+# Build the bridge image (bridge binary + setup website) and push it to Docker
+# Hub, tagged with the version in bridge/Cargo.toml (and :latest). The server
+# then only pulls it.
 #
 #   scripts/release-bridge.sh            build + push maxthemerman/bc-bridge:<version>
 #   REPO=someone/bc-bridge scripts/release-bridge.sh
@@ -20,12 +21,15 @@ if docker manifest inspect "$REPO:$VERSION" >/dev/null 2>&1; then
   echo "$REPO:$VERSION already exists on Docker Hub; bump the version in bridge/Cargo.toml" >&2
   exit 1
 fi
-if [[ -n $(git status --porcelain bridge/) ]]; then
-  echo "bridge/ has uncommitted changes; commit first so the image matches a commit" >&2
+# The image holds the bridge binary and the setup website (setup_ui/, built by
+# dx inside the Dockerfile), so both must match the commit.
+if [[ -n $(git status --porcelain -- bridge/ setup_ui/ .dockerignore) ]]; then
+  echo "bridge/ or setup_ui/ has uncommitted (or untracked) changes; commit first so the image matches a commit" >&2
   exit 1
 fi
 
-docker build --platform linux/amd64 -t "$REPO:$VERSION" -t "$REPO:latest" ./bridge
+# Build context = repo root (see .dockerignore), Dockerfile in bridge/.
+docker build --platform linux/amd64 -f bridge/Dockerfile -t "$REPO:$VERSION" -t "$REPO:latest" .
 docker push "$REPO:$VERSION"
 docker push "$REPO:latest"
 echo "pushed $REPO:$VERSION ($(git rev-parse --short HEAD))"

@@ -2,7 +2,7 @@
 
 > Handoff document for an agent picking up this work. Read it fully before writing code.
 >
-> **Current state (2026-12-13):** the bridge works end to end on real WhatsApp (in-app linking, auto chats + initial copy, messages both ways, edits). Bridge account is `msg_bot`. bens_chat `main` (`0642241`) has everything the bridge needs (JWT sockets, reconnect, membership check). Next: deploy the bridge to the production server (Phase 6 → runbook). Sections below "Session N" are history; the Status table, runbook and Blockers are current.
+> **Current state (2026-12-13):** the bridge works end to end on real WhatsApp (in-app linking, auto chats + initial copy, messages both ways, edits). Bridge account is `msg_bot`. bens_chat `main` (`0642241`) has everything the bridge needs (JWT sockets, reconnect, membership check). Next: deploy the bridge to the production server (Phase 6 → runbook), and the setup website for WhatsApp linking (Phase 4 → Option B, decided 2026-12-27). Sections below "Session N" are history; the Status table, runbook and Blockers are current.
 
 ## Status (2026-12-13, updated session 7)
 
@@ -11,7 +11,7 @@
 | 1. Infra (homeserver + bridges) | **Done** — stack runs; real WhatsApp QR link done 2026-11-28, relinked fresh 2026-12-04 (user's phone, Bens Chat user `bridgetest`) |
 | 2. Bridge service skeleton | **Done** — `bridge/`, in compose |
 | 3. Text messages both directions | **Done, confirmed end to end on real WhatsApp 2026-12-04** (Bens Chat → Dad/Brian arrived on the phone, replies came back) |
-| 4. Account linking + auto-created chats + initial chat copy | **Done, tested on real WhatsApp 2026-12-13**: in-app linking (chat with `msg_bot`, `connect whatsapp +<number>`, pairing code), 15 chats auto-created with initial copy, relink handover, `split_portals` on. CLI `bc-bridge link` still works. A settings-page UI (Option B) is later |
+| 4. Account linking + auto-created chats + initial chat copy | **Done, tested on real WhatsApp 2026-12-13**: in-app linking (chat with `msg_bot`, `connect whatsapp +<number>`, pairing code), 15 chats auto-created with initial copy, relink handover, `split_portals` on. CLI `bc-bridge link` still works. **Next (decided 2026-12-27): setup website (Option B)** — Dioxus site in `setup_ui/`, served by the bridge's axum, where users sign in with Bens Chat and link WhatsApp; Google Messages stays on the `msg_bot` chat for now. Option A2 (AI assistant) unchanged |
 | 5. Replies, media, edits, reactions | **Edits WhatsApp → Bens Chat done, tested 2026-12-13** (Meta AI answer grows in place; human edits). Two-way chat with friends confirmed. Rest not started (replies, media → `[image] name` placeholder, Bens Chat → WhatsApp edits, deletes, reactions) |
 | 6. Deploy | **Next.** Stack is production-ready (memory limits, log rotation, healthy tuwunel, `scripts/backup.sh`, configurable network/paths); runbook under Phase 6. Not yet on the server |
 
@@ -138,6 +138,7 @@ A Beeper-like setup: users of **Bens Chat** (the user's own Rust chat app) see t
 | Path | What |
 |---|---|
 | `/home/mgs/matrix/` | **This project.** All new code/config goes here. |
+| `/home/mgs/matrix/setup_ui/` | User's Dioxus web app for the setup website (Option B); `dx bundle --web --release` → static `public/` served by the bridge. The user writes the pages. |
 | `/home/mgs/matrix/test_bot/` | User's working example: `Bot::new(name).no_responce(..)` printing every incoming message (name from `BENS_CHAT_USER`, default `t0`; it is the user's example, not part of the bridge). |
 | `/home/mgs/bens_chat/shared/src/lib.rs` | Shared crate `bens-chat-shared` (structs + `Bot`). Read-only for us. |
 | `/home/mgs/bens_chat/backend/src/` | Chat app backend (axum + socketioxide + Postgres). Read-only for us. |
@@ -274,8 +275,101 @@ Decided 2026-12-09: a chat with the bridge account first (no backend/frontend wo
 - **Code:** `src/provision.rs` = mautrix provisioning v3 client (`flows`, `start`, `submit`, `logins` via `/whoami`, `logout` via `/logout/{id}`), shared with `bc-bridge link` (refactored onto it). `src/setup.rs` = command parsing, phone normalisation, the `phone` login driven in a background task (10-min cap), one login at a time per user (`State.linking`). `ensure_puppet` records the user → puppet mapping before the login so invites are recognised.
 - Verified against the running mautrix-whatsapp: `/whoami` returns `logins[]` (`id`, `name`, `state.state_event`), `phone` flow's first step is `user_input` with field `phone_number`. Not yet seen live: the `display_and_wait` step (`type: "code"`) and `complete` — confirm on the first real test.
 - Tests: `setup::tests::{parses_commands, phones}`.
-- **Caveats / later:** the pairing code is posted in the chat, so anyone else in it sees it (help text says to use a 1:1 chat with the bridge). The user has to add `msg_bot` themselves; creating the setup chat at signup would need a backend change. `disconnect` → mautrix may clean up portals; relinking could then create duplicate chats (untested). Google Messages stays CLI-only (cookie login). Pairing-code phishing (someone requests a code for another person's number and convinces them to type it) is inherent to WhatsApp's flow; WhatsApp warns the phone owner.
+- **Caveats / later:** the pairing code is posted in the chat, so anyone else in it sees it (help text says to use a 1:1 chat with the bridge). The user has to add `msg_bot` themselves; creating the setup chat at signup would need a backend change. `disconnect` → mautrix may clean up portals; relinking could then create duplicate chats (untested). Google Messages now also links in-app: **connect gmessages** opens the Google-account cookie flow, walks through pasting a browser cURL/Cookie header, and shows the confirmation emoji; Google has retired QR pairing. CLI `link gmessages` still works. Pairing-code phishing (someone requests a code for another person's number and convinces them to type it) is inherent to WhatsApp's flow; WhatsApp warns the phone owner.
 - **Test:** as your own Bens Chat user (not linked yet, or `disconnect whatsapp` first): new chat → add `msg_bot` → `help` → `connect whatsapp +<number>` → enter the code → watch `docker compose logs -f bridge` for `setup command`, `whatsapp linked`, then `created Bens Chat chat for portal`.
+
+#### In-app linking — Option A2: `msg_bot` as an AI chat assistant (proposed 2026-12-19, not started)
+**Why:** when the app was shown to people, they talked to `msg_bot` in plain language ("hi, how do I connect my WhatsApp?") instead of sending keywords like `help`, and anything that isn't a command is ignored today. Make `msg_bot` a chatbot (Claude) that understands normal messages, calls tools to do the linking, and walks the user through finding the button in WhatsApp.
+- **Where it gets built — probably Bens Chat, not the bridge (user, 2026-12-19):** the user expects to build this in Bens Chat itself (an AI assistant chat in the app), so it is listed under the user's items below. Then the bridge only has to expose the linking actions as tools the Bens Chat assistant can call: e.g. a small authenticated HTTP API on the bridge (`POST /link/whatsapp {phone}`, `GET /link/status`, `POST /link/cancel`, `POST /link/disconnect`), with the Bens Chat user taken from a token the backend signs, never from the request body. The bridge still posts the pairing code into the chat itself. The rest of this section (flow, tools, system prompt, limits) applies wherever it is built; if it ends up in the bridge, it plugs in as described next.
+- **User flow:** user writes anything to `msg_bot` → the assistant explains what it can do and asks for their WhatsApp number (with country code) → calls `connect_whatsapp` → the bridge posts the pairing code → the assistant explains where to enter it, step by step, and answers follow-ups ("I can't find Linked devices", "it says the code is wrong") → "✅ WhatsApp connected" as now.
+- **Where it plugs in:** same entry point as Option A (`outgoing.rs` → `setup::handle` for non-bridged chats with `msg_bot`). Keep the existing keyword parser as a fast path: an exact command still runs directly (no API call); everything else goes to the assistant. If the API key is missing or the API is down, fall back to today's behaviour plus a short "send `help`" reply.
+- **Tools (thin wrappers over `setup.rs` / `provision.rs`, no new linking logic):**
+  - `connect_whatsapp(phone_number)` — normalise and validate in code (as `setup::phones`), start the phone login. The **bridge posts the pairing code itself**, word for word; the model only gets "code sent" back, so it can never mistype the code.
+  - `whatsapp_status()` — linked / not linked / linking in progress.
+  - `cancel_linking()`.
+  - `disconnect_whatsapp()` — only after the user has clearly confirmed; the bridge also asks for a yes before it acts.
+  - Every tool acts on the **sender of the message** (taken from the Bens Chat message, never from the model's arguments), so a prompt can't make it act on someone else's account.
+- **System prompt content:** what Bens Chat and the bridge do; the exact steps to find the linking screen — Android: WhatsApp → ⋮ (top right) → Linked devices → Link a device → "Link with phone number instead"; iPhone: WhatsApp → Settings (bottom right) → Linked devices → Link a device → "Link with phone number instead"; the code expires after a few minutes; the number needs the country code; tips for "wrong code" / "too many attempts"; recommend a 1:1 chat with `msg_bot` because the code is visible to everyone in the chat. Stay on topic (linking and using the bridge); politely decline anything else. Reply in the user's language. Short messages (it's a chat).
+- **Conversation memory:** last ~20 messages of the setup chat (in memory per chat, or re-read from Bens Chat), capped by size. Linking state comes from `State.linking` / `whatsapp_status`, not from what the model remembers.
+- **Implementation notes:** Rust has no official Anthropic SDK → raw HTTP (`reqwest`) to `POST /v1/messages` with a hand-written tool loop (max ~5 rounds per user message). Tools with `strict: true`, `tool_choice: auto` (forced tool choice is rejected on current models), `thinking: {type: "adaptive"}` with low effort for chat, check `stop_reason` (including `refusal`) before using the reply. Config in the git-ignored `.env`: `ANTHROPIC_API_KEY`, optional `CLAUDE_MODEL` (default `claude-opus-5-5`; `claude-haiku-5-5` is much cheaper and probably enough for this — **user's decision**). Per-user rate limit (e.g. 30 messages/hour) and a daily spend cap so a chatty or malicious user can't run up the bill. Log tool calls, not message text.
+- **Optional:** send a greeting when a user adds `msg_bot` to a chat (needs the bridge to see "user added to chat" events). Later, the same assistant could answer "why didn't my message arrive?" using bridge status.
+- **Open questions for the user:** which model (cost vs quality); keep the keyword commands visible in the help text or hide them; store setup-chat history or keep it in memory only.
+- **Tests:** unit tests for tool argument validation and the "acts only on the sender" rule; a mocked-API test of the tool loop (connect → code posted by bridge → status); manual test on real WhatsApp with a non-technical message like "hey can you connect my whatsapp".
+
+#### In-app linking — Option B: setup website served by the bridge (decided 2026-12-27; bridge side built 2026-12-27, not tested live)
+**Decided (user, 2026-12-27):** linking moves to a website. The user enters their Bens Chat login and their WhatsApp number on a web page; the bridge does the linking and then creates the proxy chats exactly as today (Phase 4). The site is a **Dioxus** web app (`setup_ui/`, started by the user) built with `dx bundle --web --release` into a static `public/` folder, which the **bridge's own axum server serves** (one binary, monolithic). The page's form posts to JSON endpoints on the same server, which call the existing linking code. **WhatsApp only for now**: Google Messages stays on the `msg_bot` chat flow (Option A) until revisited. Option A keeps working (same engine); Option A2's status is unchanged (user's call).
+
+**New user flow (WhatsApp)**
+1. The user opens the setup site (e.g. `https://link.bens-chat.team-stingray.com`, hostname TBD).
+2. **Sign in:** Bens Chat username + password → `POST /api/login`. The bridge checks them with Bens Chat's existing `POST /auth/login` (as `benschat.rs` does for `msg_bot`) and, on success, sets its own session cookie. Wrong login → "username or password is wrong".
+3. **Status:** the page calls `GET /api/status` and shows "WhatsApp: not connected" (or "connected as +1 …" with a **Disconnect** button, which asks for confirmation).
+4. **Number:** the user enters their WhatsApp number with country code → `POST /api/link/whatsapp {phone}`. The bridge validates it with the existing `phone.rs` rules (unknown country code / `+41 07…` mistakes refused with the same hints) before starting anything.
+5. **Pairing code:** the page shows the 8-character code large, the number it's for with its country (`+1 4107397474 (US/Canada)`, as `describe_phone`), and the steps: Android: WhatsApp → ⋮ → Linked devices → Link a device → "Link with phone number instead"; iPhone: WhatsApp → Settings → Linked devices → Link a device → "Link with phone number instead". A **Cancel** button (`POST /api/link/cancel`) and a note that the code expires in a few minutes.
+6. **Done:** once the code is entered on the phone, the page shows "✅ WhatsApp connected — open Bens Chat, your chats appear within a minute or two." Nothing changes after this point: mautrix invites the puppet to the portal rooms, `portal.rs` creates the Bens Chat chats (owned by `msg_bot`, the user added) with the initial copy, and an open Bens Chat tab gets them live via `added_to_chat`.
+7. **Failures:** timeout (10-min cap, as `LINK_TIMEOUT`) or a mautrix error → message plus a **Get a new code** button. Already connected → the page says so instead of starting a login (same `clear_dead_logins` check as today). A login already running for this user (from the site or `msg_bot`) → the page picks it up and shows its current step instead of starting a second.
+- Later, optional: on a computer, offer a QR code instead of the pairing code (WhatsApp `qr` flow; `qr_svg` already exists).
+
+**Bridge side (to build)**
+- **Second listener**, e.g. `SETUP_LISTEN_ADDR=0.0.0.0:29401`, with its own router. The appservice endpoints on 29400 stay private (only tuwunel reaches them); only 29401 is exposed, through the Cloudflare tunnel on the server.
+- **Static files (decided 2026-12-27):** the bundled `public/` folder is **copied into the bridge's container image** (not embedded in the binary) and served directly by the bridge's axum at `/` — **no nginx or other proxy**. Directory from env `SETUP_UI_DIR` (default `/public` in the image), `index.html` as the fallback for unknown non-`/api` paths so client-side routes work. `tower-http` `ServeDir` (new dependency, `fs` feature).
+- **API** (JSON, same origin, so no CORS):
+  | Endpoint | Does |
+  |---|---|
+  | `POST /api/login {username, password}` | check with Bens Chat `/auth/login` → session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`), ~1 h expiry |
+  | `POST /api/logout` | drop the session |
+  | `GET /api/status` | WhatsApp linked / not linked / linking in progress (as `status_one`) |
+  | `POST /api/link/whatsapp {phone}` | start the `phone` login for the session's user |
+  | `GET /api/link/state` | current step of the running login: `waiting`, `code {code, phone}`, `done`, `failed {message}`; the page polls it every ~2 s |
+  | `POST /api/link/cancel` | as `setup::cancel` |
+  | `POST /api/disconnect/whatsapp` | as `setup::disconnect` |
+- **The Bens Chat user always comes from the session**, never from the request body. Sessions in memory (lost on restart → sign in again; fine).
+- **Separate the linking engine from the chat:** `drive_link` (`setup.rs`) currently posts every prompt with `reply(st, job.parent, …)`. Change it to emit events (`Prompt`, `Code`, `Qr`, `Done`, `Failed`) to a sink: the **chat sink** posts them to Bens Chat as today (Option A unchanged), the **web sink** stores the latest state in the user's `ActiveLink` for `/api/link/state`. `Job.parent` becomes part of the chat sink. Answers (only needed for Google Messages later) keep using the existing `tx` channel.
+- **Polling, not SSE/websocket:** simplest from Dioxus and avoids Cloudflare closing idle connections (~100 s) during the wait for the code.
+- **Security:** don't log or store the password or request bodies; rate-limit `/api/login` per IP and per username (e.g. 10/15 min); the password is only forwarded to Bens Chat over HTTPS. Note: users give their Bens Chat password to the bridge's page. The cleaner long-term option is a "Link WhatsApp" button in Bens Chat that hands the bridge a token signed by the backend (backend change → user's side), which would replace step 2.
+- **Compose / deploy:** expose 29401 on the bridge service (dev: `127.0.0.1:29401`; server: on the tunnel's network) and add a tunnel hostname → `bridge:29401` in the runbook (the tunnel points straight at the bridge; no nginx). **Image (decided 2026-12-27):** the Dioxus bundle goes into the same container as the bridge binary, at `/public`. The Docker build context must therefore include `setup_ui/` (or its bundled output); `scripts/release-bridge.sh` and the local `build:` in `docker-compose.local.yml` both produce an image with the site in it. Check where `dx bundle --web --release` writes its output (Dioxus 0.7: probably `setup_ui/target/dx/setup_ui/release/web/public/`).
+- **Tests:** unit tests for the session/"user from session only" rule and the web sink state transitions; manual: sign in on the site, link a real WhatsApp, chats appear in Bens Chat; wrong password; bad number; cancel; timeout; already linked; disconnect.
+
+**Dioxus app (`setup_ui/`, user's)** — currently a text input + button whose `post()` only `println!`s. Needs: sign-in form, status view, number form, code + instructions view, polling `/api/link/state`. In the browser it calls the API with relative URLs (`/api/...`) so the session cookie is sent; `println!` doesn't reach the browser console in wasm (use `web_sys::console` / `tracing` for logs) and `reqwest` or `gloo-net` work in wasm for the requests. For `dx serve` during development, either proxy `/api` to `localhost:29401` (`Dioxus.toml` `[[web.proxy]]`) or test against the bridge serving the bundle. `setup_ui/` is a plain folder of this repo (its own `.git` removed 2026-12-27). The current `post()` is a placeholder.
+
+**Estimate:** bridge side (engine/sink split, second router, sessions, API, static serving, compose + release script) ~2–3 h of agent work; Dioxus pages on the user's side; ~1 h real-phone testing together.
+
+**Built (2026-12-27, uncommitted):**
+- **Code:** `bridge/src/web.rs` holds the router, sessions, rate limit and static serving. **The exact API contract is in its top doc comment**; build the Dioxus forms against it.
+  - `setup.rs`: the engine emits `LinkEvent`s to `Sink::Chat(parent)` (the chat flow is unchanged word for word) or `Sink::Web`; state lives in `setup::Links`. `benschat.rs` has `check_login`; `main.rs` binds the second listener.
+  - Every response is JSON `{"ok":…}`; errors are `{"ok":false,"error":"…"}` with 400/401/404/409/429/502.
+  - `/api/link/state` returns one of `idle | waiting | code{code,phone,phone_label} | done{message} | failed{message}`. Finished results are kept for 30 min.
+  - `/api/link/whatsapp` picks up a login already running for the user (`resumed:true`) instead of starting a second one.
+- **Env vars:** `SETUP_LISTEN_ADDR` (default `0.0.0.0:29401`; `off` disables it), `SETUP_UI_DIR` (`/public`), `SETUP_COOKIE_SECURE` (default `true`; Chrome and Firefox accept Secure cookies on `http://localhost`, set `false` for Safari or plain http elsewhere).
+- **Security:**
+  - Cookie `bc_setup`: HttpOnly, SameSite=Strict, fixed 1 h.
+  - Sign-in rate limit: 10 per 15 min, per IP and per username. `CF-Connecting-IP` is trusted only from a loopback or private peer; fine because the port is published on 127.0.0.1 only. `X-Forwarded-For` is ignored.
+  - No password or request body is logged.
+  - A web login that mautrix asks for extra input fails with a pointer to the `msg_bot` chat.
+- **Image:**
+  - `bridge/Dockerfile` has a `ui` stage that runs dx (pinned `DX_VERSION=0.7.12`, sha256-checked, x86_64 only) and copies the bundle to `/public`; the image grows by about 0.7 MB.
+  - The build context is the repo root: the root `.dockerignore` is an allowlist and `bridge/.dockerignore` is deleted. `docker-compose.local.yml` builds with `context: .`.
+  - The base `docker-compose.yml` sets `SETUP_LISTEN_ADDR` and publishes `127.0.0.1:${SETUP_PORT:-29401}`.
+  - `release-bridge.sh` also requires `setup_ui/` and `.dockerignore` to be clean.
+  - dx logs a harmless "dx and dioxus versions are incompatible" (dioxus 0.7.10 in `setup_ui/Cargo.lock`); `cargo update -p dioxus` silences it (user's call).
+  - The bundle is written to `setup_ui/target/dx/setup_ui/release/web/public/` (about 710 KB, must be served at `/`).
+- **Verified:**
+  - `cargo test`: 25/25 pass; `clippy --all-targets` is clean.
+  - Image built; in an isolated container: `/` → 200 html, an unknown route falls back to `index.html`, `.wasm` is served as `application/wasm`, `/api/status` without a session → 401, unknown `/api` → JSON 404, the appservice port is not reachable.
+  - **Not verified:** a real Bens Chat sign-in (the local backend container was crash-looping during the test) and a real WhatsApp link. The release binary's RAM/size is not measured.
+- **Open:** the tunnel target. The runbook says Bens Chat's tunnel goes to `127.0.0.1:9821`, so cloudflared looks host-installed → use `http://127.0.0.1:29401`. If it runs in a container, use `http://bridge:29401` on a shared network and drop the port line.
+
+**Runbook addition (Phase 6, setup website):**
+- The image already contains the site and nothing is needed on the server beyond `git pull` (for the new env var and port) plus the usual image pull.
+- In the Cloudflare Tunnel, add a public hostname (e.g. `link.bens-chat.team-stingray.com`, TBD) → `http://127.0.0.1:29401`.
+- Keep "Always Use HTTPS" on (the cookie is Secure). Don't put Bot Fight Mode or a challenge on `/api/*`, because the page polls every ~2 s. A WAF rate-limit rule on `/api/login` is a fine extra.
+- Check on the server: `curl -sI http://127.0.0.1:29401/` → 200, then sign in from a browser.
+
+**Dioxus pages built (2026-12-27, uncommitted):** `setup_ui/src/main.rs` covers sign in, status (signed in as / sign out), the number form, the waiting step, the code view with the Android and iPhone steps, polling `/api/link/state` every 2 s, done → status reload → "Connected as …" with Disconnect (asks to confirm), failed → message + **Get a new code**, cancel, and a note when a Google Messages login is running in the chat. A 401 at any point goes back to sign-in. New dependencies: `gloo-net`, `gloo-timers`, `serde`, `serde_json`, `web-sys`. Styles are plain CSS in `assets/main.css` (the Tailwind file is no longer linked). `Dioxus.toml` proxies `/api` to `127.0.0.1:29401` for `dx serve`. Checked: clippy (wasm32) is clean, `dx bundle --web --release` works, and every state rendered in headless Chromium against a mock API, including polling from code to connected on its own. **Not checked:** the real bridge. The running local bridge container doesn't answer on 29401 (old image, rebuild needed), and the Bens Chat backend is crash-looping because it can't resolve `db`.
+
+**Next steps:**
+1. ~~The user writes the Dioxus pages.~~ Done (see above).
+2. Fix the local Bens Chat backend (its `db` container), rebuild the bridge image (`docker compose build bridge`), then test sign-in and a real WhatsApp link through the site.
+3. Commit (including `setup_ui/` and `.dockerignore`) and release.
 
 ### Phase 5 — Rich features
 
@@ -372,7 +466,10 @@ bens_chat `main` = `0642241` (2026-12-13, `sockets` merged): normal bridge build
 | `POST /users` returns the new user's `password_hash` in its response (live on prod) → return only the name / `{"res": "success"}` | backend | Soon (security) |
 | Connect 4 broken: `PATCH /messages` goes to `update_message`; `Connect4Board.js` still calls it with `?name=` → give `update_connect` its own route | backend + frontend | User's app regression, not the bridge |
 | Include `chat_id` (root id) in `new_message` payload | backend | Optional, Phase 5 simplification |
+| AI chat assistant for linking (Option A2: plain-language chat, calls tools to add the phone number, explains where "Link a device" is in WhatsApp) | backend (+ bridge tool API) | Phase 4 polish, after deploy |
 | Bens Chat → WhatsApp edits/deletes: the `Bot` would need to forward `update_message` (and a delete event) | shared crate (+ backend for deletes) | Phase 5 later |
+| Setup website pages (Option B): sign-in, status, number, code view, polling — the bridge only serves the bundle and the `/api` | `setup_ui/` (Dioxus) | Option B |
+| Optional: "Link WhatsApp" button in Bens Chat that passes a backend-signed token to the setup site, so users don't type their password into the bridge's page | backend + frontend | Option B later |
 
 Done (for reference): `PATCH /messages?id=` + `update_message` (`801d598`); sockets joined on add (`0055e4a`); JWT socket auth (`02126d9`); bot password from `BOT_PASSWORD` + socket reconnect + no `unwrap` (`ca960f2`, `b56fda9`); membership check on nested `POST /messages` (`77e22f4`); `Bot::start` removed; RustFS creds from env, ports on 127.0.0.1 (`fe27a26`).
 

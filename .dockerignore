@@ -1,0 +1,15 @@
+# Build context = repo root (bridge/Dockerfile). Allowlist: send only what the
+# image needs, never .env, data/, config/ (secrets) or target/ dirs.
+*
+!bridge/Cargo.toml
+!bridge/Cargo.lock
+!bridge/migrations
+!bridge/src
+!setup_ui/Cargo.toml
+!setup_ui/.gitignore
+!setup_ui/Cargo.lock
+!setup_ui/Dioxus.toml
+!setup_ui/assets
+!setup_ui/src
+!setup_ui/tailwind.css
+!setup_ui/clippy.toml

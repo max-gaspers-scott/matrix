@@ -60,6 +60,35 @@ impl BensChat {
         }
     }
 
+    /// Check another user's Bens Chat login (for the setup website). Ok(None):
+    /// wrong username or password. Ok(Some(name)): the account's name as Bens
+    /// Chat spells it. The password is only forwarded, never kept or logged.
+    pub async fn check_login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<String>, Error> {
+        let env: Envelope = self
+            .http
+            .post(format!("{}/auth/login", self.base))
+            .json(&json!({"username": username, "password": password}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        match (env.status.as_str(), env.payload) {
+            ("success", Some(p)) => Ok(Some(p["username"].as_str().unwrap_or(username).to_owned())),
+            // Bens Chat answers "Invalid username or password" (or a DB
+            // error) with status "error"; treat any refusal as a wrong login.
+            _ => {
+                if let Some(e) = env.error.filter(|e| e != "Invalid username or password") {
+                    tracing::warn!("bens chat login check: {e}");
+                }
+                Ok(None)
+            }
+        }
+    }
+
     async fn token(&self, refresh: bool) -> Result<String, Error> {
         let mut t = self.token.lock().await;
         if refresh || t.is_none() {
@@ -139,6 +168,58 @@ impl BensChat {
             ("success", Some(p)) => Ok(serde_json::from_value(p)?),
             _ => Err(format!("GET /messages: {}", env.error.unwrap_or_default()).into()),
         }
+    }
+
+    /// Upload a small image (e.g. a QR SVG) and return its object key. The
+    /// message content then uses {"url": key}, which the apps render as an
+    /// image. Uses the backend's presigned-upload endpoints like the web client.
+    pub async fn upload_image(
+        &self,
+        chat_id: Uuid,
+        file_extension: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, Error> {
+        let url = format!("{}/minio-post", self.base);
+        let ext = file_extension.to_owned();
+        let v: Value = self
+            .with_token(|token| {
+                let req = self
+                    .http
+                    .get(&url)
+                    .query(&[
+                        ("chat_id", chat_id.to_string()),
+                        ("file_extension", ext.clone()),
+                    ])
+                    .bearer_auth(token);
+                async move { Ok(req.send().await?.error_for_status()?.json().await?) }
+            })
+            .await?;
+        if v["status"].as_str() != Some("success") {
+            return Err(format!(
+                "minio-post: {}",
+                v["error"].as_str().unwrap_or("unexpected response")
+            )
+            .into());
+        }
+        let upload_url = v["upload_url"]
+            .as_str()
+            .ok_or("minio-post: missing upload_url")?;
+        let object_key = v["object_key"]
+            .as_str()
+            .ok_or("minio-post: missing object_key")?
+            .to_owned();
+        let res = self
+            .http
+            .put(upload_url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(format!("image upload failed: {}", res.status()).into());
+        }
+        Ok(object_key)
     }
 
     /// Add `user_name` to the chat (the bridge account must be a participant).
