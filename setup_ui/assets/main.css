@@ -8,6 +8,7 @@
     --accent-text: #08210f;
     --error: #ff6b6b;
     --ok: #4ade80;
+    --warn: #fbbf24;
 }
 
 * { box-sizing: border-box; }
@@ -54,7 +55,7 @@ body {
 
 label { font-size: 0.9rem; color: var(--muted); }
 
-input {
+input, textarea {
     width: 100%;
     padding: 10px 12px;
     font-size: 1rem;
@@ -63,7 +64,8 @@ input {
     background: var(--bg);
     color: var(--text);
 }
-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.85rem; resize: vertical; }
+input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 
 button {
     padding: 10px 14px;
@@ -106,3 +108,22 @@ button.link {
 
 .steps h3 { margin: 8px 0 2px; font-size: 0.95rem; }
 .steps p { color: var(--muted); }
+
+ol.steps { margin: 0; padding-left: 1.3rem; display: flex; flex-direction: column; gap: 6px; }
+
+.copy {
+    display: block;
+    margin-top: 4px;
+    padding: 8px 10px;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    user-select: all;
+}
+
+.warn { padding: 8px 12px; border-left: 3px solid var(--warn); }
+
+.emoji { font-size: 5rem; line-height: 1.2; text-align: center; }

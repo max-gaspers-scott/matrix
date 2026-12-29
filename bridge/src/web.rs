@@ -1,9 +1,10 @@
 //! The setup website (PLAN.md Phase 4, "Option B"): a second listener
 //! (`SETUP_LISTEN_ADDR`, default `0.0.0.0:29401`) that serves the bundled
 //! Dioxus site from `SETUP_UI_DIR` at `/` and a small JSON API under `/api`.
-//! Users sign in with their Bens Chat login and link WhatsApp; the linking
-//! itself is the same engine as the `msg_bot` chat (`setup`), with the web
-//! sink. Google Messages stays chat-only.
+//! Users sign in with their Bens Chat login and link WhatsApp (phone
+//! number → pairing code) or Google Messages (pasted Google cookies → emoji
+//! to tap); the linking itself is the same engine as the `msg_bot` chat
+//! (`setup`), with the web sink.
 //!
 //! The Bens Chat user is always the one of the session cookie, never a field
 //! of the request body. Same origin as the page, so there is no CORS layer;
@@ -17,12 +18,12 @@
 //!
 //! | status | when |
 //! |---|---|
-//! | 400 | malformed body, bad phone number (the error has the hint) |
+//! | 400 | malformed body, bad phone number, empty paste (the error has the hint) |
 //! | 401 | no or expired session; wrong username or password on login |
 //! | 404 | unknown `/api/...` path |
 //! | 409 | already connected / not connected / another login running |
 //! | 429 | too many sign-in attempts |
-//! | 502 | Bens Chat or the WhatsApp bridge couldn't be reached / failed |
+//! | 502 | Bens Chat or a mautrix bridge couldn't be reached / failed |
 //!
 //! Endpoints (all but `login` need the session cookie):
 //!
@@ -34,29 +35,38 @@
 //!   Works without a session too.
 //! - `GET /api/status` →
 //!   `{"ok": true, "user": "alice", "linking": null | "whatsapp" | "gmessages",
-//!     "whatsapp": {"status": "connected" | "not_connected" | "linking",
-//!                  "accounts": [{"name": "+14155550100", "state": "CONNECTED"}]}}`.
+//!     "whatsapp": {"status": "connected" | "not_connected" | "linking" | "unavailable",
+//!                  "accounts": [{"name": "+14155550100", "state": "CONNECTED"}]},
+//!     "gmessages": {...same shape}}`.
 //!   `linking` is the login running for this user (from the site or the
-//!   chat); `accounts` is empty while `status` is `linking`.
+//!   chat); `accounts` is empty while `status` is `linking`, or `unavailable`
+//!   (that bridge didn't answer).
 //! - `POST /api/link/whatsapp` `{"phone": "+1 415 555 0100"}` → the same
 //!   shape as `GET /api/link/state` plus `"resumed": bool`. `resumed: true`:
 //!   a WhatsApp login was already running for this user (e.g. started in the
 //!   chat) and is returned instead of starting a second; the phone is then
 //!   ignored. Errors: 400 bad number, 409 already connected, 409 a Google
 //!   Messages login is running.
-//! - `GET /api/link/state` → `{"ok": true, "state": ...}` with
-//!   - `"idle"`: no WhatsApp login running and none finished recently,
-//!   - `"waiting"`: started, no code yet,
+//! - `POST /api/link/gmessages` `{"cookies": "curl 'https://..."}` → as
+//!   above. `cookies` is whatever was copied from the browser: a cURL command,
+//!   a Cookie header or JSON. It goes to mautrix only; it is never logged,
+//!   stored or posted in a chat. Missing cookies show up as `failed`.
+//! - `GET /api/link/state` → `{"ok": true, "state": ..., "network":
+//!   "whatsapp" | "gmessages"}` (no `network` when `idle`) with
+//!   - `"idle"`: no login running and none finished recently,
+//!   - `"waiting"`: started, nothing to show yet,
+//!   - `"emoji"`, plus `"emoji": "🦊"`: tap it on the phone,
 //!   - `"code"`, plus `"code": "ABCD-EFGH"`, `"phone": "+14155550100"`,
 //!     `"phone_label": "+1 4155550100 (US/Canada)"`,
 //!   - `"done"`, plus `"message"` (e.g. "✅ WhatsApp connected (…)…"),
 //!   - `"failed"`, plus `"message"` (timeout, mautrix error, …).
 //!
 //!   `done`/`failed` stay readable for 30 minutes or until a new login
-//!   starts. Poll every ~2 s while `waiting`/`code`.
+//!   starts. Poll every ~2 s while `waiting`/`code`/`emoji`.
 //! - `POST /api/link/cancel` (no body) → `{"ok": true, "cancelled": bool}`;
+//!   cancels whichever login is running, also one started in the chat;
 //!   afterwards the state is `idle`.
-//! - `POST /api/disconnect/whatsapp` (no body) →
+//! - `POST /api/disconnect/whatsapp`, `POST /api/disconnect/gmessages` (no body) →
 //!   `{"ok": true, "disconnected": ["+14155550100"]}`; 409 when not
 //!   connected or while a login is running.
 
@@ -78,7 +88,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 use crate::State;
-use crate::setup::{self, Disconnected, Sink};
+use crate::config::network_label;
+use crate::setup::{self, Disconnected, Seed, Sink};
 
 const COOKIE: &str = "bc_setup";
 const SESSION_TTL: Duration = Duration::from_secs(60 * 60);
@@ -88,6 +99,8 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Keys the limiter tracks at most; beyond that new keys are refused rather
 /// than letting someone grow the map without bound.
 const LIMITER_MAX_KEYS: usize = 10_000;
+/// Longest cookie paste; one cURL command is a few kB.
+const MAX_COOKIES: usize = 64 * 1024;
 
 /// Signed-in browsers: token → (Bens Chat user, expiry). In memory only, so
 /// a restart signs everyone out (fine for a one-off setup page).
@@ -239,6 +252,11 @@ fn upstream(what: &str, e: impl std::fmt::Display) -> ApiError {
     err(StatusCode::BAD_GATEWAY, format!("{what}: {e}"))
 }
 
+fn unreachable_bridge(network: &str, e: impl std::fmt::Display) -> ApiError {
+    let what = format!("couldn't reach the {} bridge", network_label(network));
+    upstream(&what, e)
+}
+
 fn no_store(mut res: Response) -> Response {
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -276,9 +294,11 @@ fn api(w: Web) -> Router {
         .route("/api/logout", post(logout))
         .route("/api/status", get(status))
         .route("/api/link/whatsapp", post(link_whatsapp))
+        .route("/api/link/gmessages", post(link_gmessages))
         .route("/api/link/state", get(link_state))
         .route("/api/link/cancel", post(link_cancel))
         .route("/api/disconnect/whatsapp", post(disconnect_whatsapp))
+        .route("/api/disconnect/gmessages", post(disconnect_gmessages))
         // never fall through to index.html for API typos
         .route("/api", any(not_found))
         .route("/api/{*rest}", any(not_found))
@@ -394,108 +414,169 @@ async fn logout(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
 async fn status(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
     let user = w.user(&headers)?;
     let linking = w.st.linking.lock().unwrap().active_network(&user);
-    let whatsapp = if linking == Some("whatsapp") {
-        json!({"status": "linking", "accounts": []})
-    } else {
-        let logins = async {
-            setup::prov_for(&w.st, &user, "whatsapp")
-                .await?
-                .logins()
-                .await
-        }
-        .await
-        .map_err(|e| upstream("couldn't reach the WhatsApp bridge", e))?;
-        let connected = logins.iter().any(|l| !setup::is_dead(&l.state));
-        let accounts: Vec<Value> = logins
-            .iter()
-            .map(|l| json!({"name": l.name, "state": l.state}))
-            .collect();
-        json!({
-            "status": if connected { "connected" } else { "not_connected" },
-            "accounts": accounts,
-        })
-    };
-    Ok(ok(
-        json!({"user": user, "linking": linking, "whatsapp": whatsapp}),
-    ))
+    // one after the other: both may have to create the user's puppet
+    let whatsapp = network_status(&w, &user, "whatsapp", linking).await;
+    let gmessages = network_status(&w, &user, "gmessages", linking).await;
+    Ok(ok(json!({
+        "user": user,
+        "linking": linking,
+        "whatsapp": whatsapp,
+        "gmessages": gmessages,
+    })))
 }
 
-/// `{"state": ...}` for the user's WhatsApp login (`idle` if none).
+/// A bridge that doesn't answer is `unavailable`, so it doesn't hide the
+/// other network.
+async fn network_status(w: &Web, user: &str, network: &str, linking: Option<&str>) -> Value {
+    if linking == Some(network) {
+        return json!({"status": "linking", "accounts": []});
+    }
+    let logins = async { setup::prov_for(&w.st, user, network).await?.logins().await }.await;
+    let logins = match logins {
+        Ok(logins) => logins,
+        Err(e) => {
+            tracing::warn!(network, "setup site: status: {e}");
+            return json!({"status": "unavailable", "accounts": []});
+        }
+    };
+    let connected = logins.iter().any(|l| !setup::is_dead(&l.state));
+    let accounts: Vec<Value> = logins
+        .iter()
+        .map(|l| json!({"name": l.name, "state": l.state}))
+        .collect();
+    json!({
+        "status": if connected { "connected" } else { "not_connected" },
+        "accounts": accounts,
+    })
+}
+
+/// `{"state": ..., "network": ...}` for the user's login (`idle` if none).
 fn state_json(w: &Web, user: &str) -> Value {
     match w.st.linking.lock().unwrap().view(user, Instant::now()) {
-        Some(("whatsapp", state)) => serde_json::to_value(state).unwrap_or(Value::Null),
-        _ => json!({"state": "idle"}),
+        Some((network, state)) => {
+            let mut v = serde_json::to_value(state).unwrap_or(Value::Null);
+            v["network"] = network.into();
+            v
+        }
+        None => json!({"state": "idle"}),
+    }
+}
+
+/// The answer when `running` is already being linked: its state if that is
+/// what was asked for, else 409.
+fn resume(w: &Web, user: &str, network: &str, running: &str) -> ApiResult {
+    if running != network {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "You're already connecting {}; finish or cancel that first.",
+                network_label(running)
+            ),
+        ));
+    }
+    let mut v = state_json(w, user);
+    v["resumed"] = Value::Bool(true);
+    Ok(ok(v))
+}
+
+/// Start `flow` unless a login is running or the network is connected.
+async fn begin_link(
+    w: &Web,
+    user: &str,
+    network: &'static str,
+    flow: &str,
+    seed: Seed,
+) -> ApiResult {
+    // Checked here too (drive_link checks again) so the page can say so
+    // instead of showing a login that fails right away.
+    let live = async {
+        let p = setup::prov_for(&w.st, user, network).await?;
+        setup::clear_dead_logins(&p, user, network).await
+    }
+    .await
+    .map_err(|e| unreachable_bridge(network, e))?;
+    if let Some(l) = live.first() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is already connected ({}). Disconnect it first to switch accounts.",
+                network_label(network),
+                l.name
+            ),
+        ));
+    }
+
+    match setup::start_link(&w.st, user, network, Some(flow.to_owned()), seed, Sink::Web) {
+        Ok(()) => {
+            let mut v = state_json(w, user);
+            v["resumed"] = Value::Bool(false);
+            Ok(ok(v))
+        }
+        // another login got in between the caller's check and now
+        Err(running) => resume(w, user, network, running),
     }
 }
 
 #[derive(Deserialize)]
-struct LinkRequest {
+struct WhatsAppRequest {
     phone: String,
 }
 
 async fn link_whatsapp(
     AxState(w): AxState<Web>,
     headers: HeaderMap,
-    b: Result<Json<LinkRequest>, JsonRejection>,
+    b: Result<Json<WhatsAppRequest>, JsonRejection>,
 ) -> ApiResult {
     let user = w.user(&headers)?;
     let req = body(b)?;
-    let resume = |w: &Web, running: &str| -> ApiResult {
-        if running != "whatsapp" {
-            return Err(err(
-                StatusCode::CONFLICT,
-                format!(
-                    "You're connecting {} in the chat with the bridge account; finish or cancel that first.",
-                    crate::config::network_label(running)
-                ),
-            ));
-        }
-        let mut v = state_json(w, &user);
-        v["resumed"] = Value::Bool(true);
-        Ok(ok(v))
-    };
     // bound first: an `if let` would hold the lock while `resume` takes it
     let running = w.st.linking.lock().unwrap().active_network(&user);
     if let Some(running) = running {
-        return resume(&w, running);
+        return resume(&w, &user, "whatsapp", running);
     }
     let phone =
         setup::normalize_phone(req.phone.trim()).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let seed = Seed {
+        phone: Some(phone),
+        cookies: None,
+    };
+    begin_link(&w, &user, "whatsapp", "phone", seed).await
+}
 
-    // Checked here too (drive_link checks again) so the page can say so
-    // instead of showing a login that fails right away.
-    let live = async {
-        let p = setup::prov_for(&w.st, &user, "whatsapp").await?;
-        setup::clear_dead_logins(&p, &user, "whatsapp").await
+/// No `Debug`: the cookies are as good as the user's Google session.
+#[derive(Deserialize)]
+struct GMessagesRequest {
+    cookies: String,
+}
+
+async fn link_gmessages(
+    AxState(w): AxState<Web>,
+    headers: HeaderMap,
+    b: Result<Json<GMessagesRequest>, JsonRejection>,
+) -> ApiResult {
+    let user = w.user(&headers)?;
+    let req = body(b)?;
+    let running = w.st.linking.lock().unwrap().active_network(&user);
+    if let Some(running) = running {
+        return resume(&w, &user, "gmessages", running);
     }
-    .await
-    .map_err(|e| upstream("couldn't reach the WhatsApp bridge", e))?;
-    if let Some(l) = live.first() {
+    if req.cookies.trim().is_empty() {
         return Err(err(
-            StatusCode::CONFLICT,
-            format!(
-                "WhatsApp is already connected ({}). Disconnect it first to switch numbers.",
-                l.name
-            ),
+            StatusCode::BAD_REQUEST,
+            "Paste the copied cURL command first.",
         ));
     }
-
-    match setup::start_link(
-        &w.st,
-        &user,
-        "whatsapp",
-        Some("phone".to_owned()),
-        Some(phone),
-        Sink::Web,
-    ) {
-        Ok(()) => {
-            let mut v = state_json(&w, &user);
-            v["resumed"] = Value::Bool(false);
-            Ok(ok(v))
-        }
-        // another login got in between the check above and now
-        Err(running) => resume(&w, running),
+    if req.cookies.len() > MAX_COOKIES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "That's too long. Copy only the “config” request, not all of them.",
+        ));
     }
+    let seed = Seed {
+        phone: None,
+        cookies: Some(req.cookies),
+    };
+    begin_link(&w, &user, "gmessages", "google", seed).await
 }
 
 async fn link_state(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
@@ -505,25 +586,38 @@ async fn link_state(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
 
 async fn link_cancel(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
     let user = w.user(&headers)?;
-    let cancelled = setup::cancel_link(&w.st, &user, Some("whatsapp")).is_some();
+    let cancelled = setup::cancel_link(&w.st, &user, None).is_some();
     Ok(ok(json!({"cancelled": cancelled})))
 }
 
-async fn disconnect_whatsapp(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
+async fn disconnect_whatsapp(w: AxState<Web>, headers: HeaderMap) -> ApiResult {
+    disconnect(w, headers, "whatsapp").await
+}
+
+async fn disconnect_gmessages(w: AxState<Web>, headers: HeaderMap) -> ApiResult {
+    disconnect(w, headers, "gmessages").await
+}
+
+async fn disconnect(
+    AxState(w): AxState<Web>,
+    headers: HeaderMap,
+    network: &'static str,
+) -> ApiResult {
     let user = w.user(&headers)?;
-    match setup::disconnect_network(&w.st, &user, "whatsapp").await {
+    match setup::disconnect_network(&w.st, &user, network).await {
         Ok(Disconnected::Done(names)) => Ok(ok(json!({"disconnected": names}))),
-        Ok(Disconnected::NotConnected) => {
-            Err(err(StatusCode::CONFLICT, "WhatsApp isn't connected."))
-        }
+        Ok(Disconnected::NotConnected) => Err(err(
+            StatusCode::CONFLICT,
+            format!("{} isn't connected.", network_label(network)),
+        )),
         Ok(Disconnected::Busy(running)) => Err(err(
             StatusCode::CONFLICT,
             format!(
                 "A {} login is in progress; cancel it first.",
-                crate::config::network_label(running)
+                network_label(running)
             ),
         )),
-        Err(e) => Err(upstream("couldn't reach the WhatsApp bridge", e)),
+        Err(e) => Err(unreachable_bridge(network, e)),
     }
 }
 
@@ -597,19 +691,24 @@ mod tests {
     }
 
     async fn test_state(ui_dir: &str) -> Arc<State> {
+        test_state_at(ui_dir, "http://127.0.0.1:9").await
+    }
+
+    /// `url` stands in for the homeserver, Bens Chat and both bridges.
+    async fn test_state_at(ui_dir: &str, url: &str) -> Arc<State> {
         let cfg = crate::config::Config {
-            homeserver: "http://127.0.0.1:9".into(),
+            homeserver: url.into(),
             server_name: "bridge.test".into(),
             as_token: "as".into(),
             hs_token: "hs".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             database_url: "sqlite::memory:".into(),
-            bc_url: "http://127.0.0.1:9".into(),
+            bc_url: url.into(),
             bc_user: "msg_bot".into(),
             bc_password: "x".into(),
             puppet_prefix: "bc_".into(),
-            whatsapp_provision: "http://127.0.0.1:9".into(),
-            gmessages_provision: "http://127.0.0.1:9".into(),
+            whatsapp_provision: url.into(),
+            gmessages_provision: url.into(),
             provision_secret: "s".into(),
             initial_copy_delay_secs: 0,
             setup_listen: None,
@@ -693,6 +792,7 @@ mod tests {
                 .unwrap()
         };
         let (_, v) = call(&app, get("/api/link/state")).await;
+        assert_eq!(v["network"], "whatsapp");
         assert_eq!(v["phone_label"], "+1 4155550100 (US/Canada)");
         let req = Request::post("/api/link/cancel")
             .header(header::COOKIE, format!("{COOKIE}={alice}"))
@@ -723,6 +823,121 @@ mod tests {
         let (status, v) = call(&app, req).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(v["error"].as_str().unwrap().contains("country code"), "{v}");
+    }
+
+    fn post_json(path: &str, token: &str, v: Value) -> Request<Body> {
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("{COOKIE}={token}"))
+            .body(Body::from(v.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gmessages_requests_are_checked() {
+        let st = test_state("/nonexistent").await;
+        let w = Web::new(st.clone());
+        let alice = w.sessions.lock().unwrap().create("alice", Instant::now());
+        let app = api(w);
+        let path = "/api/link/gmessages";
+
+        let (status, _) = call(&app, post_json(path, "forged", json!({"cookies": "SID=a"}))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for bad in [" ".to_owned(), "x".repeat(MAX_COOKIES + 1)] {
+            let (status, _) = call(&app, post_json(path, &alice, json!({"cookies": bad}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // one login at a time, whichever network
+        setup::test_install(&st, "alice", "whatsapp", "ALIC-CODE", "+14155550100");
+        let (status, v) = call(&app, post_json(path, &alice, json!({"cookies": "SID=a"}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(v["error"].as_str().unwrap().contains("WhatsApp"), "{v}");
+    }
+
+    /// The whole website flow against a fake homeserver + mautrix-gmessages.
+    #[tokio::test]
+    async fn gmessages_links_from_pasted_cookies() {
+        let got = Arc::new(Mutex::new(Value::Null));
+        let tapped = Arc::new(tokio::sync::Notify::new());
+        let (g, t) = (got.clone(), tapped.clone());
+        let fake = Router::new()
+            .route(
+                "/_matrix/provision/v3/whoami",
+                get(|| async { Json(json!({"logins": []})) }),
+            )
+            .route(
+                "/_matrix/provision/v3/login/flows",
+                get(|| async { Json(json!({"flows": [{"id": "google"}]})) }),
+            )
+            .route(
+                "/_matrix/provision/v3/login/start/google",
+                post(|| async {
+                    Json(json!({"login_id": "l", "step_id": "c", "type": "cookies",
+                        "cookies": {"fields": [
+                            {"id": "SID", "required": true},
+                            {"id": "OSID", "required": true}]}}))
+                }),
+            )
+            .route(
+                "/_matrix/provision/v3/login/step/l/c/cookies",
+                post(move |Json(v): Json<Value>| async move {
+                    *g.lock().unwrap() = v;
+                    Json(
+                        json!({"login_id": "l", "step_id": "e", "type": "display_and_wait",
+                        "display_and_wait": {"type": "emoji", "data": "🦊"}}),
+                    )
+                }),
+            )
+            .route(
+                "/_matrix/provision/v3/login/step/l/e/display_and_wait",
+                post(move || async move {
+                    t.notified().await;
+                    Json(json!({"login_id": "l", "step_id": "d", "type": "complete"}))
+                }),
+            )
+            // the homeserver's puppet registration
+            .fallback(|| async { Json(json!({})) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, fake).await });
+
+        let st = test_state_at("/nonexistent", &url).await;
+        let w = Web::new(st);
+        let alice = w.sessions.lock().unwrap().create("alice", Instant::now());
+        let app = api(w);
+        let wait_for = async |want: &str| {
+            for _ in 0..200 {
+                let req = Request::get("/api/link/state")
+                    .header(header::COOKIE, format!("{COOKIE}={alice}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let (_, v) = call(&app, req).await;
+                if v["state"] == want {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never got to {want}");
+        };
+        let path = "/api/link/gmessages";
+
+        // an incomplete paste fails with what's missing, and can be retried
+        let (status, v) = call(&app, post_json(path, &alice, json!({"cookies": "SID=a"}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let v = wait_for("failed").await;
+        assert!(v["message"].as_str().unwrap().contains("OSID"), "{v}");
+
+        let curl = "curl 'https://messages.google.com/web/config' -b 'NID=n; SID=a; OSID=b'";
+        let (status, v) = call(&app, post_json(path, &alice, json!({"cookies": curl}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let v = wait_for("emoji").await;
+        assert_eq!(v["emoji"], "🦊");
+        assert_eq!(v["network"], "gmessages");
+        assert_eq!(*got.lock().unwrap(), json!({"SID": "a", "OSID": "b"}));
+
+        tapped.notify_one();
+        assert_eq!(wait_for("done").await["network"], "gmessages");
     }
 
     #[tokio::test]
