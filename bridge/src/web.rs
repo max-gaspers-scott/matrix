@@ -51,10 +51,17 @@
 //!   above. `cookies` is whatever was copied from the browser: a cURL command,
 //!   a Cookie header or JSON. It goes to mautrix only; it is never logged,
 //!   stored or posted in a chat. Missing cookies show up as `failed`.
+//! - `POST /api/link/gmessages/check` `{"result": "{\"token\": ...}"}` →
+//!   the link state. Answers the `check` state with what the script copied.
+//!   Errors: 400 not a usable result (the login keeps waiting), 409 no login
+//!   is waiting for one.
 //! - `GET /api/link/state` → `{"ok": true, "state": ..., "network":
 //!   "whatsapp" | "gmessages"}` (no `network` when `idle`) with
 //!   - `"idle"`: no login running and none finished recently,
 //!   - `"waiting"`: started, nothing to show yet,
+//!   - `"check"`, plus `"script": "..."`: Google wants a browser check; the
+//!     user runs the script in the console of the signed-in window and posts
+//!     the result to `/api/link/gmessages/check`,
 //!   - `"emoji"`, plus `"emoji": "🦊"`: tap it on the phone,
 //!   - `"code"`, plus `"code": "ABCD-EFGH"`, `"phone": "+14155550100"`,
 //!     `"phone_label": "+1 4155550100 (US/Canada)"`,
@@ -62,7 +69,7 @@
 //!   - `"failed"`, plus `"message"` (timeout, mautrix error, …).
 //!
 //!   `done`/`failed` stay readable for 30 minutes or until a new login
-//!   starts. Poll every ~2 s while `waiting`/`code`/`emoji`.
+//!   starts. Poll every ~2 s while `waiting`/`code`/`check`/`emoji`.
 //! - `POST /api/link/cancel` (no body) → `{"ok": true, "cancelled": bool}`;
 //!   cancels whichever login is running, also one started in the chat;
 //!   afterwards the state is `idle`.
@@ -99,7 +106,7 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Keys the limiter tracks at most; beyond that new keys are refused rather
 /// than letting someone grow the map without bound.
 const LIMITER_MAX_KEYS: usize = 10_000;
-/// Longest cookie paste; one cURL command is a few kB.
+/// Longest cookie (or browser check) paste; one cURL command is a few kB.
 const MAX_COOKIES: usize = 64 * 1024;
 
 /// Signed-in browsers: token → (Bens Chat user, expiry). In memory only, so
@@ -295,6 +302,7 @@ fn api(w: Web) -> Router {
         .route("/api/status", get(status))
         .route("/api/link/whatsapp", post(link_whatsapp))
         .route("/api/link/gmessages", post(link_gmessages))
+        .route("/api/link/gmessages/check", post(link_gmessages_check))
         .route("/api/link/state", get(link_state))
         .route("/api/link/cancel", post(link_cancel))
         .route("/api/disconnect/whatsapp", post(disconnect_whatsapp))
@@ -579,6 +587,32 @@ async fn link_gmessages(
     begin_link(&w, &user, "gmessages", "google", seed).await
 }
 
+#[derive(Deserialize)]
+struct CheckRequest {
+    result: String,
+}
+
+async fn link_gmessages_check(
+    AxState(w): AxState<Web>,
+    headers: HeaderMap,
+    b: Result<Json<CheckRequest>, JsonRejection>,
+) -> ApiResult {
+    let user = w.user(&headers)?;
+    let req = body(b)?;
+    if req.result.len() > MAX_COOKIES {
+        return Err(err(StatusCode::BAD_REQUEST, "That's too long."));
+    }
+    // a bad paste leaves the login waiting, so the user can try again
+    let token = setup::parse_check(&req.result).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if !w.st.linking.lock().unwrap().answer_check(&user, token) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "That connection isn't waiting for a security check any more.",
+        ));
+    }
+    Ok(ok(state_json(&w, &user)))
+}
+
 async fn link_state(AxState(w): AxState<Web>, headers: HeaderMap) -> ApiResult {
     let user = w.user(&headers)?;
     Ok(ok(state_json(&w, &user)))
@@ -860,7 +894,8 @@ mod tests {
     async fn gmessages_links_from_pasted_cookies() {
         let got = Arc::new(Mutex::new(Value::Null));
         let tapped = Arc::new(tokio::sync::Notify::new());
-        let (g, t) = (got.clone(), tapped.clone());
+        let checked = Arc::new(Mutex::new(Value::Null));
+        let (g, c, t) = (got.clone(), checked.clone(), tapped.clone());
         let fake = Router::new()
             .route(
                 "/_matrix/provision/v3/whoami",
@@ -883,6 +918,15 @@ mod tests {
                 "/_matrix/provision/v3/login/step/l/c/cookies",
                 post(move |Json(v): Json<Value>| async move {
                     *g.lock().unwrap() = v;
+                    Json(json!({"login_id": "l", "step_id": "b", "type": "cookies",
+                        "cookies": {"extract_js": "(async () => 1)()\n", "fields": [
+                            {"id": "botguard_token", "required": true}]}}))
+                }),
+            )
+            .route(
+                "/_matrix/provision/v3/login/step/l/b/cookies",
+                post(move |Json(v): Json<Value>| async move {
+                    *c.lock().unwrap() = v;
                     Json(
                         json!({"login_id": "l", "step_id": "e", "type": "display_and_wait",
                         "display_and_wait": {"type": "emoji", "data": "🦊"}}),
@@ -931,7 +975,22 @@ mod tests {
         let curl = "curl 'https://messages.google.com/web/config' -b 'NID=n; SID=a; OSID=b'";
         let (status, v) = call(&app, post_json(path, &alice, json!({"cookies": curl}))).await;
         assert_eq!(status, StatusCode::OK, "{v}");
+
+        // Google's browser check: a bad result can be corrected
+        let v = wait_for("check").await;
+        assert!(v["script"].as_str().unwrap().contains("(async () => 1)()"));
+        let check = "/api/link/gmessages/check";
+        let (status, _) = call(&app, post_json(check, &alice, json!({"result": "x"}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let result = r#"{"token":"t","salt":"s"}"#;
+        let (status, v) = call(&app, post_json(check, &alice, json!({"result": result}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["state"], "waiting");
+
         let v = wait_for("emoji").await;
+        assert_eq!(*checked.lock().unwrap(), json!({"botguard_token": result}));
+        let (status, _) = call(&app, post_json(check, &alice, json!({"result": result}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(v["emoji"], "🦊");
         assert_eq!(v["network"], "gmessages");
         assert_eq!(*got.lock().unwrap(), json!({"SID": "a", "OSID": "b"}));

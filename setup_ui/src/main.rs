@@ -149,6 +149,9 @@ enum LinkState {
         phone: String,
         phone_label: String,
     },
+    Check {
+        script: String,
+    },
     Emoji {
         emoji: String,
     },
@@ -164,7 +167,10 @@ impl LinkState {
     fn running(&self) -> bool {
         matches!(
             self,
-            LinkState::Waiting | LinkState::Code { .. } | LinkState::Emoji { .. }
+            LinkState::Waiting
+                | LinkState::Code { .. }
+                | LinkState::Check { .. }
+                | LinkState::Emoji { .. }
         )
     }
 }
@@ -367,6 +373,7 @@ fn NetworkCard(
                 (_, LinkState::Code { code, phone_label, .. }) => rsx! {
                     CodeView { code, phone_label, link, error }
                 },
+                (_, LinkState::Check { script }) => rsx! { CheckView { script, page, link, error } },
                 (_, LinkState::Emoji { emoji }) => rsx! { EmojiView { emoji, link, error } },
                 ("connected", _) => rsx! {
                     Connected { network, accounts: status.accounts.clone(), page, link, error }
@@ -481,7 +488,7 @@ fn CookieForm(
                     "Right-click the request named " strong { "config" } " → Copy → "
                     strong { "Copy as cURL (bash)" } "."
                 }
-                li { "Paste it below, then close the private window. Don't sign out in it, or the connection stops working." }
+                li { "Paste it below. Keep the private window open until you're connected, then close it without signing out (signing out ends the connection)." }
             }
             p { class: "warn small",
                 "What you paste gives access to your Google account, like a signed-in browser. It's sent only to the Bens Chat message bridge, which keeps it to stay connected. Never paste it anywhere else."
@@ -501,6 +508,88 @@ fn CookieForm(
                 if busy() { "Starting…" } else if again { "Try again" } else { "Connect Google Messages" }
             }
         }
+    }
+}
+
+/// Google sometimes wants a script run in the signed-in browser.
+#[component]
+fn CheckView(
+    script: String,
+    page: Signal<Page>,
+    link: Signal<Link>,
+    error: Signal<Option<String>>,
+) -> Element {
+    let mut result = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut copied = use_signal(|| false);
+
+    let to_copy = script.clone();
+    let copy = move |_| {
+        // a JSON string is a valid JS string
+        let text = Value::String(to_copy.clone());
+        document::eval(&format!("navigator.clipboard.writeText({text})"));
+        copied.set(true);
+    };
+    let submit = move |evt: FormEvent| async move {
+        evt.prevent_default();
+        if busy() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let body = json!({"result": result()});
+        let res = post("/api/link/gmessages/check", Some(body)).await;
+        busy.set(false);
+        match res.and_then(parse::<Link>) {
+            Ok(state) => link.set(state),
+            Err(e) if e.unauthorized() => page.set(Page::SignIn),
+            Err(e) => {
+                error.set(Some(e.message));
+                if e.status == 409 {
+                    refresh(page, link).await;
+                }
+            }
+        }
+    };
+
+    rsx! {
+        form { class: "stack", onsubmit: submit,
+            p { strong { "One more step: " } "Google wants to check that you're using a real browser." }
+            ol { class: "steps",
+                li {
+                    "Copy this script:"
+                    textarea { class: "script", rows: "3", readonly: true, "aria-label": "Script", value: "{script}" }
+                    button { r#type: "button", class: "secondary", onclick: copy,
+                        if copied() { "Copied" } else { "Copy script" }
+                    }
+                }
+                li {
+                    "Go back to the private window, still on messages.google.com/web/config, and open the "
+                    strong { "Console" } " tab next to Network."
+                }
+                li {
+                    "Paste the script and press Enter. If the browser refuses, type " strong { "allow pasting" }
+                    ", press Enter and paste again."
+                }
+                li { "Wait up to 30 seconds for “Done”. The result is then copied: paste it below." }
+            }
+            p { class: "warn small",
+                "Scripts pasted in the Console can act as you on that site. This one comes from the open-source mautrix bridge and only makes the check's result. Never do this with a script someone sends you."
+            }
+            label { r#for: "check", "Result of the script" }
+            textarea {
+                id: "check",
+                rows: "3",
+                autocomplete: "off",
+                spellcheck: "false",
+                value: "{result}",
+                oninput: move |e| result.set(e.value()),
+            }
+            button { r#type: "submit", disabled: busy(),
+                if busy() { "Sending…" } else { "Continue" }
+            }
+        }
+        CancelButton { link, error }
     }
 }
 
