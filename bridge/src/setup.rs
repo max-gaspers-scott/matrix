@@ -62,6 +62,11 @@ pub enum LinkState {
         phone: String,
         phone_label: String,
     },
+    /// Google Messages: run `script` in the signed-in browser and send back
+    /// what it copies (`Links::answer_check`).
+    Check {
+        script: String,
+    },
     /// Google Messages: tap this emoji on the phone.
     Emoji {
         emoji: String,
@@ -87,6 +92,10 @@ pub(crate) enum LinkEvent {
     Qr {
         data: String,
         text: String,
+    },
+    /// Google's browser check (website only).
+    Check {
+        script: String,
     },
     /// The emoji to pick on the phone.
     Emoji {
@@ -120,6 +129,9 @@ fn next_state(cur: &LinkState, ev: &LinkEvent) -> LinkState {
                 phone,
             }
         }
+        LinkEvent::Check { script } => LinkState::Check {
+            script: script.clone(),
+        },
         LinkEvent::Emoji { emoji, .. } => LinkState::Emoji {
             emoji: emoji.clone(),
         },
@@ -230,6 +242,23 @@ impl Links {
             .get(user)
             .filter(|f| now.duration_since(f.at) < FINISHED_TTL)
             .map(|f| (f.network, f.state.clone()))
+    }
+
+    /// Hand a (valid, see `parse_check`) check result to `user`'s login.
+    /// False if it isn't waiting for one.
+    pub(crate) fn answer_check(&mut self, user: &str, token: String) -> bool {
+        let Some(session) = self
+            .active
+            .get_mut(user)
+            .filter(|s| matches!(s.state, LinkState::Check { .. }))
+        else {
+            return false;
+        };
+        if session.tx.send(token).is_err() {
+            return false;
+        }
+        session.state = LinkState::Waiting;
+        true
     }
 
     fn forget(&mut self, user: &str) {
@@ -494,6 +523,8 @@ async fn emit(st: &State, job: &Job, ev: LinkEvent) -> Result<(), crate::Error> 
 /// The chat sink: what the setup chat has always shown.
 async fn post_event(st: &State, parent: Uuid, ev: LinkEvent) -> Result<(), crate::Error> {
     match ev {
+        // never sent to a chat, see `collect_cookies`
+        LinkEvent::Check { .. } => Ok(()),
         LinkEvent::Prompt(text)
         | LinkEvent::Code { text, .. }
         | LinkEvent::Emoji { text, .. }
@@ -902,6 +933,67 @@ fn prompt_for_field(network: &str, field: &Field) -> String {
 /// mautrix-gmessages' second `cookies` step, when Google demands attestation.
 const BOTGUARD_FIELD: &str = "botguard_token";
 
+/// Google wants proof of a real browser: a token made by its own script, run
+/// where the user is signed in. mautrix supplies the script; a webview would
+/// run it, on the website the user does.
+async fn browser_check(driving: &mut Driving<'_>, step: &Value) -> Result<Value, LinkError> {
+    let js = step["cookies"]["extract_js"].as_str().unwrap_or_default();
+    if js.trim().is_empty() || !matches!(driving.job.sink, Sink::Web) {
+        return Err(msg(
+            "Google asked for an extra security check for this account that can't be done in this chat. Connect Google Messages on the setup website instead.",
+        ));
+    }
+    drain_pending(&mut driving.rx);
+    let script = check_script(js);
+    emit(driving.st, driving.job, LinkEvent::Check { script }).await?;
+    loop {
+        // the user's messages in unbridged chats also end up here: skip them
+        let answer = next_answer(driving).await?;
+        if let Ok(token) = parse_check(&answer) {
+            return Ok(json!({ BOTGUARD_FIELD: token }));
+        }
+    }
+}
+
+/// mautrix's script (an expression giving a promise of
+/// `{"botguard_token": "<json>"}`) made fit for the browser console: it copies
+/// the result, and says so. `copy` only exists at the console's top level.
+fn check_script(js: &str) -> String {
+    let js = js.trim().trim_end_matches(';');
+    format!(
+        r#"(async (copy) => {{
+if (location.hostname !== "messages.google.com") {{
+  console.error("Wrong tab: run this in the private window, on messages.google.com/web/config");
+  return;
+}}
+const result = (await ({js}
+)).{BOTGUARD_FIELD};
+copy(result);
+console.log(result);
+console.log("Done, the result is copied (it's also the line above). Go back to Bens Chat and paste it.");
+}})(copy)"#
+    )
+}
+
+/// The token to give mautrix from what the script copied. Err: for the user.
+pub(crate) fn parse_check(pasted: &str) -> Result<String, String> {
+    const WRONG: &str = "That isn't the result of the script. Run it in the private window, wait for “Done”, then paste here.";
+    let pasted = pasted.trim();
+    let v: Value = serde_json::from_str(pasted).map_err(|_| WRONG.to_owned())?;
+    if let Some(e) = v["error"].as_str().filter(|e| !e.is_empty()) {
+        let e: String = e.chars().take(200).collect();
+        return Err(format!(
+            "The check didn't work in your browser ({e}). Reload the page in the private window and run the script again."
+        ));
+    }
+    let has = |key: &str| v[key].as_str().is_some_and(|s| !s.is_empty());
+    if has("token") && has("salt") {
+        Ok(pasted.to_owned())
+    } else {
+        Err(WRONG.to_owned())
+    }
+}
+
 /// Answer a `cookies` step from one paste. The setup website can't be asked
 /// for the rest, so anything missing ends the login with what to do.
 fn pasted_cookies(paste: &str, fs: &[Field]) -> Result<Value, LinkError> {
@@ -949,11 +1041,7 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
         )));
     }
     if fs.iter().any(|f| f.id == BOTGUARD_FIELD) {
-        // Google wants a token made by its own script in the signed-in
-        // browser; nobody can paste that.
-        return Err(msg(
-            "Google asked for an extra security check for this account that can't be completed here. Open Google Messages on your phone and try again later.",
-        ));
+        return browser_check(driving, step).await;
     }
     if matches!(driving.job.sink, Sink::Web) {
         return pasted_cookies(driving.job.seed.cookies.as_deref().unwrap_or_default(), &fs);
@@ -1713,6 +1801,20 @@ mod tests {
             "curl -b '€",
         ] {
             assert!(parse_cookie_header(junk, &fs).is_empty(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn browser_check_results() {
+        let good = r#"{"token":"t","salt":"S","user_agent":"UA"}"#;
+        assert_eq!(parse_check(&format!(" {good}\n")).as_deref(), Ok(good));
+        assert!(
+            parse_check(r#"{"error":"timed out"}"#)
+                .unwrap_err()
+                .contains("timed out")
+        );
+        for bad in ["", "hello", "null", "[]", "3", r#"{"token":"t"}"#] {
+            assert!(parse_check(bad).is_err(), "{bad}");
         }
     }
 

@@ -369,9 +369,9 @@ Decided 2026-12-09: a chat with the bridge account first (no backend/frontend wo
 **Google Messages on the site (2026-12-29):** the user pastes the `config` request (Copy as cURL) from a signed-in private window → `POST /api/link/gmessages {cookies}` → the page shows the emoji (`emoji{emoji}` state) → they tap it on the phone → connected.
 - The cookies go only to mautrix (which stores them for the session): not logged, not in the bridge DB, and not in a chat, unlike Option A. An incomplete paste fails with the names of the missing cookies.
 - `/api/link/state` now has `network`; `/api/link/cancel` cancels either network; `/api/status` has `gmessages`, and a mautrix bridge that is down shows as `unavailable` instead of failing the whole page.
-- Some Google accounts get an extra attestation step (`botguard_token`) that can't be done by pasting; the login ends with an explanation.
+- Google may demand a browser check (BotGuard; inferred from the log of the first real login, 2026-12-30). mautrix then sends a second `cookies` step (`botguard_token`) with a script. The site shows it (`check{script}` state), the user runs it in the console of the signed-in window and pastes the result → `POST /api/link/gmessages/check`. In the chat the login ends with a pointer to the site. A browser extension would be friendlier for other users.
 - Fixed: a non-ASCII paste could panic the cookie parser (and with `panic = "abort"`, the bridge). Chrome's `$'…'` and Windows' `^"…^"` cURL quoting are understood.
-- **Not tested:** a real Google account and phone.
+- **Not tested:** a full link with a real Google account and phone (cookies are accepted; the browser check is not tried yet).
 
 **Next steps:**
 1. ~~The user writes the Dioxus pages.~~ Done (see above).
