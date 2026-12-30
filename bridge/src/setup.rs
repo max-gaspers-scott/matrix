@@ -62,6 +62,10 @@ pub enum LinkState {
         phone: String,
         phone_label: String,
     },
+    /// Google Messages: tap this emoji on the phone.
+    Emoji {
+        emoji: String,
+    },
     Done {
         message: String,
     },
@@ -84,6 +88,11 @@ pub(crate) enum LinkEvent {
         data: String,
         text: String,
     },
+    /// The emoji to pick on the phone.
+    Emoji {
+        emoji: String,
+        text: String,
+    },
     Done(String),
     /// `message` is the short form for the website (no chat commands).
     Failed {
@@ -99,7 +108,7 @@ impl LinkEvent {
 }
 
 /// The state after `ev`. Prompts and QR codes don't change what the site
-/// shows (WhatsApp's phone flow has neither; QR on the site is for later).
+/// shows (neither login the site offers has them).
 fn next_state(cur: &LinkState, ev: &LinkEvent) -> LinkState {
     match ev {
         LinkEvent::Prompt(_) | LinkEvent::Qr { .. } => cur.clone(),
@@ -111,6 +120,9 @@ fn next_state(cur: &LinkState, ev: &LinkEvent) -> LinkState {
                 phone,
             }
         }
+        LinkEvent::Emoji { emoji, .. } => LinkState::Emoji {
+            emoji: emoji.clone(),
+        },
         LinkEvent::Done(text) => LinkState::Done {
             message: text.clone(),
         },
@@ -428,6 +440,16 @@ fn attach_task(st: &State, user: &str, id: Uuid, handle: &tokio::task::JoinHandl
     }
 }
 
+/// Answers known before the login starts, so they aren't asked for. No
+/// `Debug`: cookies must not end up in a log line.
+#[derive(Default)]
+pub(crate) struct Seed {
+    pub phone: Option<String>,
+    /// What the user pasted on the setup website (cURL command or Cookie
+    /// header); passed to mautrix and dropped with the job.
+    pub cookies: Option<String>,
+}
+
 /// Start a login task for `user`. Err: the network of a login that is
 /// already running for them (nothing was started).
 pub(crate) fn start_link(
@@ -435,7 +457,7 @@ pub(crate) fn start_link(
     user: &str,
     network: &'static str,
     flow: Option<String>,
-    seed_phone: Option<String>,
+    seed: Seed,
     sink: Sink,
 ) -> Result<(), &'static str> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -444,7 +466,7 @@ pub(crate) fn start_link(
         user: user.to_owned(),
         network,
         flow,
-        seed_phone,
+        seed,
         sink,
         id,
     };
@@ -474,6 +496,7 @@ async fn post_event(st: &State, parent: Uuid, ev: LinkEvent) -> Result<(), crate
     match ev {
         LinkEvent::Prompt(text)
         | LinkEvent::Code { text, .. }
+        | LinkEvent::Emoji { text, .. }
         | LinkEvent::Done(text)
         | LinkEvent::Failed { text, .. } => reply(st, parent, &text).await,
         LinkEvent::Qr { data, mut text } => {
@@ -560,7 +583,11 @@ async fn connect(
         return Ok(notice);
     }
 
-    match start_link(st, user, network, flow, seed_phone, Sink::Chat(parent)) {
+    let seed = Seed {
+        phone: seed_phone,
+        cookies: None,
+    };
+    match start_link(st, user, network, flow, seed, Sink::Chat(parent)) {
         Ok(()) => Ok(String::new()),
         Err(running) => Ok(busy_notice(running)),
     }
@@ -623,7 +650,7 @@ struct Job {
     user: String,
     network: &'static str,
     flow: Option<String>,
-    seed_phone: Option<String>,
+    seed: Seed,
     sink: Sink,
     id: Uuid,
 }
@@ -660,7 +687,7 @@ async fn drive_link(
         st,
         job,
         rx,
-        phone: job.seed_phone.clone(),
+        phone: job.seed.phone.clone(),
         shown: None,
     };
 
@@ -872,6 +899,45 @@ fn prompt_for_field(network: &str, field: &Field) -> String {
     }
 }
 
+/// mautrix-gmessages' second `cookies` step, when Google demands attestation.
+const BOTGUARD_FIELD: &str = "botguard_token";
+
+/// Answer a `cookies` step from one paste. The setup website can't be asked
+/// for the rest, so anything missing ends the login with what to do.
+fn pasted_cookies(paste: &str, fs: &[Field]) -> Result<Value, LinkError> {
+    let values = parse_cookie_header(paste, fs);
+    let missing: Vec<&str> = fs
+        .iter()
+        .filter(|f| f.required && !values.contains_key(&f.id.to_ascii_lowercase()))
+        .map(|f| f.id.as_str())
+        .collect();
+    if values.is_empty() {
+        return Err(msg(
+            "There were no Google cookies in what you pasted. Copy the “config” request as cURL (bash) and paste all of it.",
+        ));
+    }
+    if !missing.is_empty() {
+        return Err(msg(format!(
+            "What you pasted is missing some Google cookies ({}). Make sure you're signed in and copied the “config” request from messages.google.com, then paste all of it.",
+            missing.join(", ")
+        )));
+    }
+    Ok(cookie_answer(&values, fs))
+}
+
+/// Only the fields mautrix declared, under their exact names.
+fn cookie_answer(values: &HashMap<String, String>, fs: &[Field]) -> Value {
+    let mut out = serde_json::Map::new();
+    for field in fs {
+        if let Some(value) = values.get(&field.id.to_ascii_lowercase())
+            && !value.is_empty()
+        {
+            out.insert(field.id.clone(), Value::String(value.clone()));
+        }
+    }
+    Value::Object(out)
+}
+
 /// Gather a mautrix `cookies` step. Whole browser Cookie-header strings are
 /// parsed at once; a missing field can also be sent as `NAME=VALUE`, or on
 /// its own when it is the only thing still needed.
@@ -882,10 +948,15 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
             "The login asked for cookies but didn't list any fields: {step}"
         )));
     }
-    if matches!(driving.job.sink, Sink::Web) {
+    if fs.iter().any(|f| f.id == BOTGUARD_FIELD) {
+        // Google wants a token made by its own script in the signed-in
+        // browser; nobody can paste that.
         return Err(msg(
-            "This login needs cookies pasted in, which the setup site can't do yet. Use the chat with the bridge account instead.",
+            "Google asked for an extra security check for this account that can't be completed here. Open Google Messages on your phone and try again later.",
         ));
+    }
+    if matches!(driving.job.sink, Sink::Web) {
+        return pasted_cookies(driving.job.seed.cookies.as_deref().unwrap_or_default(), &fs);
     }
     drain_pending(&mut driving.rx);
     let mut values: HashMap<String, String> = HashMap::new();
@@ -956,16 +1027,7 @@ async fn collect_cookies(driving: &mut Driving<'_>, step: &Value) -> Result<Valu
         }
     }
 
-    // Hand mautrix only fields it declared, under their exact names.
-    let mut out = serde_json::Map::new();
-    for field in &fs {
-        if let Some(value) = values.get(&field.id.to_ascii_lowercase())
-            && !value.is_empty()
-        {
-            out.insert(field.id.clone(), Value::String(value.clone()));
-        }
-    }
-    Ok(Value::Object(out))
+    Ok(cookie_answer(&values, &fs))
 }
 
 /// Recognised cookies in a pasted header/blob, keyed lowercase by field id.
@@ -1025,6 +1087,13 @@ fn parse_cookie_header(input: &str, fs: &[Field]) -> HashMap<String, String> {
             while start < bytes.len() && bytes[start].is_ascii_whitespace() {
                 start += 1;
             }
+            // bash's $'...' and cmd's ^"..." quoting
+            if start + 1 < bytes.len()
+                && matches!(bytes[start], b'$' | b'^')
+                && matches!(bytes[start + 1], b'\'' | b'"')
+            {
+                start += 1;
+            }
             if start < bytes.len() && matches!(bytes[start], b'\'' | b'"') {
                 start += 1;
             }
@@ -1048,7 +1117,11 @@ fn parse_cookie_header(input: &str, fs: &[Field]) -> HashMap<String, String> {
 
     for part in blob.split([';', '\n']) {
         let mut part = part.trim();
-        if part.len() >= 7 && part[..7].eq_ignore_ascii_case("cookie:") {
+        // `get`: byte 7 may be inside a character of whatever was pasted
+        if part
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cookie:"))
+        {
             part = part[7..].trim_start();
         }
         let Some((name, value)) = part.split_once('=') else {
@@ -1058,7 +1131,7 @@ fn parse_cookie_header(input: &str, fs: &[Field]) -> HashMap<String, String> {
         if known.contains_key(&name) {
             let value = value
                 .trim()
-                .trim_end_matches('\\')
+                .trim_end_matches(['\\', '^'])
                 .trim_matches(['\'', '"']);
             if !value.is_empty() {
                 out.insert(name, value.to_owned());
@@ -1102,7 +1175,8 @@ async fn show_display(driving: &mut Driving<'_>, step: &Value) -> Result<(), Lin
             if let Some(i) = instructions {
                 text.push_str(&format!("\n\n{i}"));
             }
-            emit(driving.st, driving.job, LinkEvent::Prompt(text)).await?;
+            let emoji = data.to_owned();
+            emit(driving.st, driving.job, LinkEvent::Emoji { emoji, text }).await?;
         }
         "code" => {
             let text = match (driving.job.network, driving.phone.as_deref()) {
@@ -1466,6 +1540,22 @@ mod tests {
             }
         );
 
+        // Google Messages' emoji
+        links.forget("alice");
+        let id = links.install("alice", "gmessages", tx.clone()).unwrap();
+        let emoji = LinkEvent::Emoji {
+            emoji: "🦊".into(),
+            text: "chat text".into(),
+        };
+        links.record("alice", id, &emoji, t0);
+        let (network, state) = links.view("alice", t0).unwrap();
+        assert_eq!(network, "gmessages");
+        assert_eq!(
+            serde_json::to_value(&state).unwrap(),
+            json!({"state": "emoji", "emoji": "🦊"})
+        );
+        assert!(links.take("alice", None).is_some());
+
         // cancelling (take) leaves nothing to show
         links.forget("alice");
         let _ = links.install("alice", "whatsapp", tx).unwrap();
@@ -1598,6 +1688,52 @@ mod tests {
         );
         assert_eq!(parsed.get("sid").map(String::as_str), Some("json1"));
         assert_eq!(parsed.get("hsid").map(String::as_str), Some("json2"));
+    }
+
+    #[test]
+    fn cookie_quoting_and_junk() {
+        let fs = fields(&json!({"fields": [
+            {"id": "SID", "required": true},
+            {"id": "HSID", "required": true}
+        ]}));
+        for curl in [
+            "curl 'https://x' \\\n  -b $'NID=a\\u0021; SID=s1; HSID=h1' \\\n  -H 'a: b'",
+            "curl ^\"https://x^\" ^\n  -b ^\"NID=a; SID=s1; HSID=h1^\" ^\n  -H ^\"a: b^\"",
+        ] {
+            let parsed = parse_cookie_header(curl, &fs);
+            assert_eq!(parsed.get("sid").map(String::as_str), Some("s1"), "{curl}");
+            assert_eq!(parsed.get("hsid").map(String::as_str), Some("h1"), "{curl}");
+        }
+        // must not panic (a panic aborts the whole bridge in release)
+        for junk in [
+            "cookie€ SID",
+            "ééééééé",
+            "curl -b $",
+            "curl -b ^",
+            "curl -b '€",
+        ] {
+            assert!(parse_cookie_header(junk, &fs).is_empty(), "{junk}");
+        }
+    }
+
+    #[test]
+    fn pasted_cookies_all_or_nothing() {
+        let fs = fields(&json!({"fields": [
+            {"id": "SID", "required": true},
+            {"id": "HSID", "required": true},
+            {"id": "__Secure-1PSIDTS", "required": false}
+        ]}));
+        let Ok(v) = pasted_cookies("NID=x; SID=a; HSID=b", &fs) else {
+            panic!("optional cookies aren't needed")
+        };
+        assert_eq!(v, json!({"SID": "a", "HSID": "b"}));
+        let failure = |paste: &str| match pasted_cookies(paste, &fs) {
+            Err(LinkError::Message(m)) => m,
+            _ => panic!("should fail: {paste}"),
+        };
+        let m = failure("SID=secret-value");
+        assert!(m.contains("(HSID)") && !m.contains("secret-value"), "{m}");
+        assert!(failure("hello").contains("no Google cookies"));
     }
 
     #[test]

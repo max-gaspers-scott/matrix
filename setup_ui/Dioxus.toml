@@ -3,7 +3,7 @@
 [web.app]
 
 # HTML title tag content
-title = "Bens Chat · Connect WhatsApp"
+title = "Bens Chat · Connect your messages"
 
 # include `assets` in web platform
 [web.resource]
